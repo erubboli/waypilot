@@ -21,7 +21,7 @@ jobs:
           pacman -Syu --noconfirm \
             base-devel rust gtk4 gtk4-layer-shell libportal-gtk4 \
             pipewire libpipewire gstreamer gst-plugins-base gst-plugin-pipewire \
-            at-spi2-core tesseract tesseract-data-eng ttf-dejavu pkgconf git
+            at-spi2-core tesseract tesseract-data-eng ttf-liberation pkgconf git
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
