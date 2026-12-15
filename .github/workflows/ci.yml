@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy & Tests (Arch Linux / GTK4)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          pacman -Syu --noconfirm \
+            base-devel rust gtk4 gtk4-layer-shell libportal-gtk4 \
+            pipewire libpipewire at-spi2-core tesseract pkgconf git
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run unit and integration tests
+        run: cargo test --workspace
+      - name: Smoke test CLI commands
+        run: |
+          cargo run -p waypilot-cli -- doctor --json
+          cargo run -p waypilot-cli -- context --demo --json

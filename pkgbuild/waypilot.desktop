@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Waypilot
+Comment=Permissioned Wayland desktop copilot and visual guide
+Comment[it]=Copilota desktop nativo Wayland con guida visiva
+Exec=waypilot
+Icon=waypilot
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=ai;assistant;copilot;wayland;hyprland;omarchy;guidance;
+StartupNotify=true
+StartupWMClass=waypilot

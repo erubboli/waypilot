@@ -1,0 +1,45 @@
+# Maintainer: Enrico Rubboli <enrico@rbb.lab>
+pkgname=waypilot
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Open-source, Wayland-native, model-independent desktop copilot for Omarchy & Hyprland"
+arch=('x86_64' 'aarch64')
+url="https://github.com/erubboli/waypilot"
+license=('MIT')
+depends=(
+  'gtk4'
+  'gtk4-layer-shell'
+  'libportal-gtk4'
+  'xdg-desktop-portal'
+  'pipewire'
+  'at-spi2-core'
+)
+optdepends=(
+  'xdg-desktop-portal-hyprland: ScreenCast and GlobalShortcuts on Hyprland'
+  'grim: Ephemeral in-memory Wayland window region capture'
+  'tesseract: Local OCR visual grounding'
+  'ollama: Offline local vision and text inference'
+)
+makedepends=('cargo' 'pkgconf')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  export RUSTUP_TOOLCHAIN=stable
+  cargo build --frozen --release -p waypilot-cli || cargo build --release -p waypilot-cli
+}
+
+check() {
+  cd "$startdir/.."
+  cargo test --release --workspace
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "target/release/waypilot" "$pkgdir/usr/bin/waypilot"
+  install -Dm644 "pkgbuild/waypilot.desktop" "$pkgdir/usr/share/applications/waypilot.desktop"
+  install -Dm644 "pkgbuild/waypilot.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/waypilot.svg"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

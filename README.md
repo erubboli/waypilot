@@ -1,0 +1,49 @@
+# Waypilot
+
+Open-source, Linux-native, model-independent desktop copilot built Wayland-first for **Omarchy** and **Hyprland**.
+
+Waypilot observes **only** explicitly shared windows, renders **100% click-through** on-screen visual guidance (`wlr-layer-shell`), pauses automatically when sensitive surfaces (`1Password`, `polkit`, `hyprlock`, `sudo`) appear, and gives you an instant emergency stop.
+
+See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
+
+## Workspace structure
+
+| Crate | Purpose |
+|---|---|
+| `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
+| `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
+| `crates/waypilot-ui` | GTK4 + `gtk4-layer-shell` compact floating assistant bar + separate click-through annotation overlay canvas dynamically themed from Omarchy |
+| `crates/waypilot-cli` | Unified `waypilot` binary (`waypilot` / `waypilot gui`, `waypilot doctor --json`, `waypilot context --json`, `waypilot stop`) |
+
+## Quick start (Omarchy / Arch Linux)
+
+```bash
+# Run unit & integration tests
+cargo test --workspace
+
+# Inspect live Wayland, Hyprland, Portal, PipeWire, AT-SPI2, OCR & Omarchy agent capabilities
+cargo run -p waypilot-cli -- doctor
+cargo run -p waypilot-cli -- doctor --json
+
+# Query active desktop context (or synthetic offline demo context)
+cargo run -p waypilot-cli -- context
+cargo run -p waypilot-cli -- context --demo --json
+
+# Launch the GTK4 floating assistant & click-through visual guidance overlay
+cargo run -p waypilot-cli -- gui
+cargo run -p waypilot-cli -- gui --demo
+```
+
+## Keyboard shortcuts (in-app)
+
+| Key | Action |
+|---|---|
+| `Escape` | Emergency Stop: clear annotations, cancel active request, halt session |
+| `Ctrl+D` | Toggle synthetic Demo guidance overlay annotations |
+| `Ctrl+O` | Load local screenshot for offline inspection |
+| `?` / `F1` | Toggle keyboard shortcut reference |
+| `Ctrl+Q` | Quit Waypilot |
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,8 @@
+/target/
+/pkgbuild/pkg/
+/pkgbuild/src/
+/pkgbuild/*.pkg.tar.*
+/pkgbuild/*.tar.gz
+*.swp
+.DS_Store
+.env

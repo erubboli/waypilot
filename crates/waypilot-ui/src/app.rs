@@ -1,0 +1,884 @@
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
+use std::time::Duration;
+
+use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use waypilot_core::context::{DesktopContext, LogicalRect, MonitorInfo, WindowInfo};
+use waypilot_core::demo::{synthetic_desktop_context, synthetic_guidance_plan};
+use waypilot_core::policy::SensitiveShield;
+use waypilot_core::session::{SessionCoordinator, SessionPhase};
+use waypilot_core::theme::OmarchyTheme;
+use waypilot_grounding::{
+    GroundingSnapshot, build_grounded_guidance, clear_ephemeral_tile_cache, inspect_live_window,
+    inspect_local_png_file,
+};
+use waypilot_hyprland::ipc::query_live_desktop_context;
+
+use crate::control::{ControlCommand, control_socket_path, spawn_control_listener};
+use crate::layer_shell::{self, Edge, KeyboardMode, Layer};
+use crate::overlay::AnnotationOverlay;
+
+#[derive(Debug, Clone, Default)]
+pub struct GuiLaunchOptions {
+    pub force_demo: bool,
+    pub auto_start_demo_overlay: bool,
+}
+
+struct AsyncGroundingResult {
+    req_gen: u64,
+    query: String,
+    outcome: Result<GroundingSnapshot, String>,
+}
+
+struct UiState {
+    session: SessionCoordinator,
+    shield: SensitiveShield,
+    context: DesktopContext,
+    /// Optional user-pinned target window address (cycles with Target button or `Ctrl+Tab`).
+    pinned_window_address: Option<String>,
+    force_demo: bool,
+    status_notice: Option<String>,
+    scan_tx: Sender<AsyncGroundingResult>,
+    theme: OmarchyTheme,
+    css_provider: gtk4::CssProvider,
+    overlay: AnnotationOverlay,
+    status_dot: gtk4::Label,
+    phase_chip: gtk4::Label,
+    target_btn: gtk4::Button,
+    drawer_revealer_box: gtk4::Box,
+    guidance_summary: gtk4::Label,
+    step_detail_label: gtk4::Label,
+    step_nav_box: gtk4::Box,
+    step_counter_label: gtk4::Label,
+    screenshot_box: gtk4::Box,
+    screenshot_picture: gtk4::Picture,
+    screenshot_name_label: gtk4::Label,
+    shortcuts_box: gtk4::Box,
+}
+
+impl UiState {
+    fn selected_window(&self) -> Option<WindowInfo> {
+        if let Some(addr) = &self.pinned_window_address
+            && let Some(found) = self
+                .context
+                .workspace_windows
+                .iter()
+                .find(|w| &w.address == addr)
+        {
+            return Some(found.clone());
+        }
+        self.context
+            .active_window
+            .clone()
+            .or_else(|| self.context.workspace_windows.first().cloned())
+    }
+
+    fn monitor_for_window(&self, win: Option<&WindowInfo>) -> Option<MonitorInfo> {
+        if let Some(w) = win
+            && let Some(mid) = w.monitor_id
+            && let Some(m) = self.context.monitors.iter().find(|m| m.id == mid)
+        {
+            return Some(m.clone());
+        }
+        self.context
+            .focused_monitor
+            .clone()
+            .or_else(|| self.context.monitors.first().cloned())
+    }
+
+    fn cycle_target_window(&mut self) {
+        let wins = &self.context.workspace_windows;
+        if wins.is_empty() {
+            self.pinned_window_address = None;
+            self.sync_widgets();
+            return;
+        }
+
+        let next_pin = match &self.pinned_window_address {
+            None => Some(wins[0].address.clone()),
+            Some(curr) => {
+                if let Some(idx) = wins.iter().position(|w| &w.address == curr) {
+                    if idx + 1 < wins.len() {
+                        Some(wins[idx + 1].address.clone())
+                    } else {
+                        // Wrap back to Auto-Focus mode
+                        None
+                    }
+                } else {
+                    Some(wins[0].address.clone())
+                }
+            }
+        };
+
+        self.pinned_window_address = next_pin;
+        self.session.clear_annotations();
+        self.status_notice = None;
+        if let Some(win) = self.selected_window() {
+            let verdict = self.shield.evaluate_window(&win);
+            self.session.apply_shield(verdict);
+        }
+        self.sync_widgets();
+    }
+
+    fn refresh_context_and_theme(&mut self) {
+        let next_ctx = if self.force_demo {
+            synthetic_desktop_context()
+        } else {
+            query_live_desktop_context().unwrap_or_else(|_| synthetic_desktop_context())
+        };
+
+        let corner_rounding = next_ctx.corner_rounding;
+        self.context = next_ctx;
+
+        // Clear stale pin if that window closed.
+        if let Some(addr) = &self.pinned_window_address
+            && !self
+                .context
+                .workspace_windows
+                .iter()
+                .any(|w| &w.address == addr)
+        {
+            self.pinned_window_address = None;
+        }
+
+        if let Some(win) = self.selected_window() {
+            let verdict = self.shield.evaluate_window(&win);
+            self.session.apply_shield(verdict);
+        }
+
+        let next_theme = OmarchyTheme::load_from_path_or_default(None, corner_rounding);
+        if next_theme != self.theme {
+            self.css_provider.load_from_string(&next_theme.to_gtk_css());
+            self.overlay.update_theme(next_theme.clone());
+            self.theme = next_theme;
+        }
+
+        self.sync_widgets();
+    }
+
+    /// Runs live grounded UI inspection on the target window (or loaded screenshot),
+    /// placing reticles ONLY on controls that actually exist on screen.
+    fn execute_grounded_query(&mut self, query: &str) {
+        if matches!(self.session.phase, SessionPhase::ShieldPaused { .. }) {
+            self.sync_widgets();
+            return;
+        }
+
+        self.status_notice = None;
+        let target_win = self.selected_window();
+        let target_mon = self.monitor_for_window(target_win.as_ref());
+
+        // Hide existing overlay rings before capture so they never contaminate OCR!
+        self.overlay.set_annotations(Vec::new());
+        if let Some(mon) = &target_mon {
+            self.overlay.pin_to_monitor(&mon.name);
+        }
+
+        // 1. Explicit `--demo` mode (offline headless synthetic mode only).
+        if self.force_demo || self.context.demo_mode {
+            let mon_size = target_mon
+                .as_ref()
+                .map(|m| {
+                    let b = m.logical_bounds();
+                    (b.width, b.height)
+                })
+                .unwrap_or((1920.0, 1080.0));
+            let req_gen = self.session.begin_thinking();
+            let plan = synthetic_guidance_plan(query, mon_size);
+            let _ = self.session.apply_plan(req_gen, plan);
+            self.sync_widgets();
+            return;
+        }
+
+        // 2. If user loaded a local screenshot file via Ctrl+O, ground asynchronously against that image.
+        if let (Some(shot_path), Some(mon)) = (
+            self.session.loaded_screenshot_path.clone(),
+            target_mon.clone(),
+        ) {
+            let req_gen = self.session.begin_thinking();
+            self.sync_widgets();
+            let bounds = target_win
+                .as_ref()
+                .map(|w| w.bounds)
+                .unwrap_or_else(|| mon.logical_bounds());
+            let tx = self.scan_tx.clone();
+            let q_owned = query.to_string();
+            let path_buf = PathBuf::from(shot_path);
+            thread::spawn(move || {
+                let outcome = inspect_local_png_file(Path::new(&path_buf), bounds, &mon)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(AsyncGroundingResult {
+                    req_gen,
+                    query: q_owned,
+                    outcome,
+                });
+            });
+            return;
+        }
+
+        // 3. Live Wayland window capture + parallel tiled Tesseract grounding on background worker.
+        let (Some(win), Some(mon)) = (target_win, target_mon) else {
+            self.status_notice = Some(
+                "No open application window on this workspace to inspect. Open an app or load a screenshot (Ctrl+O)."
+                    .into(),
+            );
+            self.sync_widgets();
+            return;
+        };
+
+        // Exclude Waypilot's own top-center floating command bar from OCR hits.
+        let mon_bounds = mon.logical_bounds();
+        let pill_w = 600.0;
+        let hud_exclusion = Some(LogicalRect::new(
+            (mon_bounds.width - pill_w) * 0.5,
+            28.0,
+            pill_w,
+            108.0,
+        ));
+
+        let req_gen = self.session.begin_thinking();
+        self.sync_widgets();
+
+        let tx = self.scan_tx.clone();
+        let q_owned = query.to_string();
+        thread::spawn(move || {
+            // Brief 35ms settle so Hyprland composites a clean frame after old reticles hide.
+            thread::sleep(Duration::from_millis(35));
+            let outcome = inspect_live_window(&win, &mon, hud_exclusion).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncGroundingResult {
+                req_gen,
+                query: q_owned,
+                outcome,
+            });
+        });
+    }
+
+    fn apply_async_grounding(&mut self, msg: AsyncGroundingResult) {
+        if msg.req_gen != self.session.generation() {
+            return;
+        }
+        match msg.outcome {
+            Ok(snapshot) => {
+                let plan = build_grounded_guidance(&msg.query, &snapshot);
+                let _ = self.session.apply_plan(msg.req_gen, plan);
+            }
+            Err(err) => {
+                self.session.phase = SessionPhase::Idle;
+                self.status_notice = Some(format!("Inspection error: {err}"));
+            }
+        }
+        self.sync_widgets();
+    }
+
+    fn trigger_emergency_stop(&mut self) {
+        self.session.emergency_stop();
+        clear_ephemeral_tile_cache();
+        self.status_notice = None;
+        self.sync_widgets();
+    }
+
+    fn sync_widgets(&mut self) {
+        // 1. Status dot & compact state chip
+        for cls in ["wp-dot-idle", "wp-dot-guiding", "wp-dot-paused"] {
+            self.status_dot.remove_css_class(cls);
+        }
+        for cls in ["wp-state-chip-guiding", "wp-state-chip-urgent"] {
+            self.phase_chip.remove_css_class(cls);
+        }
+
+        match &self.session.phase {
+            SessionPhase::Guiding => {
+                self.status_dot.add_css_class("wp-dot-guiding");
+                self.phase_chip.add_css_class("wp-state-chip-guiding");
+                self.phase_chip.set_text("GUIDING");
+            }
+            SessionPhase::ShieldPaused { .. } => {
+                self.status_dot.add_css_class("wp-dot-paused");
+                self.phase_chip.add_css_class("wp-state-chip-urgent");
+                self.phase_chip.set_text("SHIELD");
+            }
+            SessionPhase::Stopped => {
+                self.status_dot.add_css_class("wp-dot-paused");
+                self.phase_chip.add_css_class("wp-state-chip-urgent");
+                self.phase_chip.set_text("STOPPED");
+            }
+            SessionPhase::Thinking => {
+                self.status_dot.add_css_class("wp-dot-idle");
+                self.phase_chip.set_text("SCANNING");
+            }
+            SessionPhase::Idle | SessionPhase::Sharing => {
+                self.status_dot.add_css_class("wp-dot-idle");
+                self.phase_chip.set_text("READY");
+            }
+        }
+
+        // 2. Interactive target window selector button
+        let pin_prefix = if self.pinned_window_address.is_some() {
+            "󰐃 "
+        } else {
+            "󰖯 "
+        };
+        let target_label = match self.selected_window() {
+            Some(win) => {
+                let short_app = win.app_id.rsplit('.').next().unwrap_or(&win.app_id);
+                let title_part = if win.title.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", truncate_str(win.title.trim(), 22))
+                };
+                format!("{pin_prefix}{short_app}{title_part} ▾")
+            }
+            None => "󰖯 No target window ▾".into(),
+        };
+        self.target_btn.set_label(&target_label);
+
+        // 3. Progressive disclosure drawer: ONLY visible when there is active output!
+        let mut show_drawer = false;
+        match &self.session.phase {
+            SessionPhase::ShieldPaused { reason } => {
+                show_drawer = true;
+                self.guidance_summary
+                    .set_text("󰒃 Sensitive Window Auto-Shield Active");
+                self.step_detail_label.set_text(reason);
+                self.step_nav_box.set_visible(false);
+            }
+            SessionPhase::Stopped => {
+                show_drawer = true;
+                self.guidance_summary
+                    .set_text("Emergency Stop — overlays cleared.");
+                self.step_detail_label
+                    .set_text("Enter a new query or press Scan (Ctrl+D) when ready.");
+                self.step_nav_box.set_visible(false);
+            }
+            SessionPhase::Thinking => {
+                show_drawer = true;
+                self.guidance_summary
+                    .set_text("Scanning target window controls locally…");
+                self.step_detail_label
+                    .set_text("Parallel in-memory OCR running (press Esc anytime to cancel).");
+                self.step_nav_box.set_visible(false);
+            }
+            _ => {
+                if let Some(plan) = &self.session.active_plan {
+                    show_drawer = true;
+                    self.guidance_summary.set_text(&plan.summary);
+                    if let Some(step) = plan.steps.get(self.session.current_step_idx) {
+                        self.step_detail_label
+                            .set_text(&format!("{}  —  {}", step.instruction, step.rationale));
+                        self.step_counter_label.set_text(&format!(
+                            "{} / {}",
+                            self.session.current_step_idx + 1,
+                            plan.steps.len()
+                        ));
+                        self.step_nav_box.set_visible(true);
+                    } else {
+                        self.step_detail_label.set_text(
+                            "Tip: Click the target chip above (or press Ctrl+Tab) to switch target windows, or refine your search term.",
+                        );
+                        self.step_nav_box.set_visible(false);
+                    }
+                } else if let Some(notice) = &self.status_notice {
+                    show_drawer = true;
+                    self.guidance_summary.set_text(notice);
+                    self.step_detail_label.set_text("");
+                    self.step_nav_box.set_visible(false);
+                }
+            }
+        }
+        self.drawer_revealer_box.set_visible(show_drawer);
+
+        // 4. Optional ephemeral local screenshot preview
+        if let Some(path) = &self.session.loaded_screenshot_path {
+            self.screenshot_name_label
+                .set_text(&format!("󰄀 Ephemeral shot: {path}"));
+            self.screenshot_box.set_visible(true);
+        } else {
+            self.screenshot_picture.set_paintable(gdk::Paintable::NONE);
+            self.screenshot_box.set_visible(false);
+        }
+
+        // 5. Update 100% click-through reticle overlay
+        let active_anns = self.session.current_annotations().to_vec();
+        self.overlay.set_annotations(active_anns);
+    }
+}
+
+fn truncate_str(input: &str, max_chars: usize) -> String {
+    let mut chars = input.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+pub fn run_gui(options: GuiLaunchOptions) -> i32 {
+    let app = gtk4::Application::builder()
+        .application_id("org.waypilot.Waypilot")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    app.connect_activate(move |app| {
+        build_ui(app, options.clone());
+    });
+
+    let exit_code = app.run_with_args::<&str>(&[]);
+    let _ = fs::remove_file(control_socket_path());
+    exit_code.into()
+}
+
+fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
+    let initial_ctx = if options.force_demo {
+        synthetic_desktop_context()
+    } else {
+        query_live_desktop_context().unwrap_or_else(|_| synthetic_desktop_context())
+    };
+    let initial_theme = OmarchyTheme::load_from_path_or_default(None, initial_ctx.corner_rounding);
+
+    let css_provider = gtk4::CssProvider::new();
+    css_provider.load_from_string(&initial_theme.to_gtk_css());
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &css_provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
+    let overlay = AnnotationOverlay::new(app, initial_theme.clone());
+
+    let pill_win = gtk4::ApplicationWindow::builder()
+        .application(app)
+        .title("Waypilot")
+        .decorated(false)
+        .resizable(false)
+        .default_width(580)
+        .build();
+    pill_win.add_css_class("waypilot-pill");
+
+    if layer_shell::init_window(&pill_win, Layer::Top, "waypilot-pill") {
+        layer_shell::set_anchor(&pill_win, Edge::Top, true);
+        layer_shell::set_margin(&pill_win, Edge::Top, 36);
+        layer_shell::set_keyboard_mode(&pill_win, KeyboardMode::OnDemand);
+    }
+
+    let shell = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    shell.add_css_class("wp-shell");
+
+    // ── Row 1: Compact Omarchy Telemetry Strip ─────────────────────────────
+    let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+
+    let status_dot = gtk4::Label::new(Some("●"));
+    status_dot.add_css_class("wp-dot-idle");
+
+    let wordmark = gtk4::Label::new(Some("WAYPILOT"));
+    wordmark.add_css_class("wp-wordmark");
+
+    let phase_chip = gtk4::Label::new(Some("READY"));
+    phase_chip.add_css_class("wp-state-chip");
+
+    let target_btn = gtk4::Button::with_label("󰖯 Target ▾");
+    target_btn.add_css_class("wp-target-btn");
+    target_btn.set_tooltip_text(Some(
+        "Click (or press Ctrl+Tab) to cycle & pin target workspace window",
+    ));
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
+    let scan_btn = gtk4::Button::with_label("Scan UI");
+    scan_btn.add_css_class("wp-ghost-btn");
+    scan_btn.set_tooltip_text(Some("Scan real visible controls in target window (Ctrl+D)"));
+
+    let shot_btn = gtk4::Button::with_label("Shot");
+    shot_btn.add_css_class("wp-ghost-btn");
+    shot_btn.set_tooltip_text(Some("Inspect a local screenshot via portal (Ctrl+O)"));
+
+    let help_btn = gtk4::Button::with_label("?");
+    help_btn.add_css_class("wp-ghost-btn");
+    help_btn.set_tooltip_text(Some("Toggle keyboard shortcut bar (? or F1)"));
+
+    let stop_btn = gtk4::Button::with_label("ESC");
+    stop_btn.add_css_class("wp-stop-btn");
+    stop_btn.set_tooltip_text(Some(
+        "Emergency Stop: clear overlays & revoke session (Esc)",
+    ));
+
+    let quit_btn = gtk4::Button::with_label("×");
+    quit_btn.add_css_class("wp-ghost-btn");
+    quit_btn.set_tooltip_text(Some("Quit Waypilot (Ctrl+Q)"));
+
+    top_row.append(&status_dot);
+    top_row.append(&wordmark);
+    top_row.append(&phase_chip);
+    top_row.append(&target_btn);
+    top_row.append(&spacer);
+    top_row.append(&scan_btn);
+    top_row.append(&shot_btn);
+    top_row.append(&help_btn);
+    top_row.append(&stop_btn);
+    top_row.append(&quit_btn);
+
+    // ── Row 2: Integrated Monospace Command Prompt ─────────────────────────
+    let prompt_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    prompt_bar.add_css_class("wp-prompt-bar");
+
+    let prompt_glyph = gtk4::Label::new(Some("❯"));
+    prompt_glyph.add_css_class("wp-prompt-glyph");
+
+    let entry = gtk4::Entry::builder()
+        .placeholder_text("Locate button, menu, or text on screen (Enter to scan)…")
+        .hexpand(true)
+        .build();
+    entry.add_css_class("wp-entry");
+
+    let locate_btn = gtk4::Button::with_label("Locate ↵");
+    locate_btn.add_css_class("wp-action-btn");
+
+    prompt_bar.append(&prompt_glyph);
+    prompt_bar.append(&entry);
+    prompt_bar.append(&locate_btn);
+
+    // ── Row 3: Progressive Disclosure Results Drawer (Hidden when idle!) ───
+    let drawer_revealer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+    let divider = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    divider.add_css_class("wp-divider");
+
+    let guidance_summary = gtk4::Label::new(None);
+    guidance_summary.add_css_class("wp-drawer-summary");
+    guidance_summary.set_xalign(0.0);
+    guidance_summary.set_wrap(true);
+    guidance_summary.set_max_width_chars(68);
+
+    let step_detail_label = gtk4::Label::new(None);
+    step_detail_label.add_css_class("wp-drawer-detail");
+    step_detail_label.set_xalign(0.0);
+    step_detail_label.set_wrap(true);
+    step_detail_label.set_max_width_chars(72);
+
+    let step_nav_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let step_counter_label = gtk4::Label::new(Some("1 / 1"));
+    step_counter_label.add_css_class("wp-keycap");
+
+    let prev_btn = gtk4::Button::with_label("← Prev");
+    prev_btn.add_css_class("wp-ghost-btn");
+    let next_btn = gtk4::Button::with_label("Next →");
+    next_btn.add_css_class("wp-action-btn");
+    let clear_ann_btn = gtk4::Button::with_label("Clear");
+    clear_ann_btn.add_css_class("wp-ghost-btn");
+
+    step_nav_box.append(&step_counter_label);
+    step_nav_box.append(&prev_btn);
+    step_nav_box.append(&next_btn);
+    step_nav_box.append(&clear_ann_btn);
+    step_nav_box.set_visible(false);
+
+    drawer_revealer_box.append(&divider);
+    drawer_revealer_box.append(&guidance_summary);
+    drawer_revealer_box.append(&step_detail_label);
+    drawer_revealer_box.append(&step_nav_box);
+    drawer_revealer_box.set_visible(false);
+
+    // ── Optional Ephemeral Screenshot Preview ──────────────────────────────
+    let screenshot_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let shot_div = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    shot_div.add_css_class("wp-divider");
+    let shot_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let screenshot_name_label = gtk4::Label::new(None);
+    screenshot_name_label.add_css_class("wp-drawer-detail");
+    screenshot_name_label.set_hexpand(true);
+    screenshot_name_label.set_xalign(0.0);
+    screenshot_name_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+
+    let clear_shot_btn = gtk4::Button::with_label("Unload");
+    clear_shot_btn.add_css_class("wp-ghost-btn");
+    shot_header.append(&screenshot_name_label);
+    shot_header.append(&clear_shot_btn);
+
+    let screenshot_picture = gtk4::Picture::builder()
+        .content_fit(gtk4::ContentFit::Contain)
+        .height_request(120)
+        .build();
+    screenshot_box.append(&shot_div);
+    screenshot_box.append(&shot_header);
+    screenshot_box.append(&screenshot_picture);
+    screenshot_box.set_visible(false);
+
+    // ── Compact Keycaps Reference Bar (`?` or `F1`) ────────────────────────
+    let shortcuts_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    let key_div = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    key_div.add_css_class("wp-divider");
+    let shortcuts_label = gtk4::Label::new(Some(
+        "Esc Stop & Clear  ·  Enter Locate  ·  Ctrl+D Scan UI  ·  Ctrl+Tab Switch Window  ·  Ctrl+O Load Shot  ·  Ctrl+Q Quit",
+    ));
+    shortcuts_label.add_css_class("wp-drawer-detail");
+    shortcuts_label.set_xalign(0.0);
+    shortcuts_box.append(&key_div);
+    shortcuts_box.append(&shortcuts_label);
+    shortcuts_box.set_visible(false);
+
+    shell.append(&top_row);
+    shell.append(&prompt_bar);
+    shell.append(&drawer_revealer_box);
+    shell.append(&screenshot_box);
+    shell.append(&shortcuts_box);
+    pill_win.set_child(Some(&shell));
+
+    let (scan_tx, scan_rx) = mpsc::channel::<AsyncGroundingResult>();
+
+    let state = Rc::new(RefCell::new(UiState {
+        session: SessionCoordinator::new(),
+        shield: SensitiveShield::default(),
+        context: initial_ctx,
+        pinned_window_address: None,
+        force_demo: options.force_demo,
+        status_notice: None,
+        scan_tx,
+        theme: initial_theme,
+        css_provider,
+        overlay: overlay.clone(),
+        status_dot,
+        phase_chip,
+        target_btn: target_btn.clone(),
+        drawer_revealer_box,
+        guidance_summary,
+        step_detail_label,
+        step_nav_box,
+        step_counter_label,
+        screenshot_box,
+        screenshot_picture,
+        screenshot_name_label,
+        shortcuts_box,
+    }));
+
+    state.borrow_mut().sync_widgets();
+
+    if options.auto_start_demo_overlay {
+        let st = Rc::clone(&state);
+        // Delay slightly so layer-shell maps cleanly before initial live window scan.
+        glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            st.borrow_mut().execute_grounded_query("");
+        });
+    }
+
+    // Wire actions
+    {
+        let st = Rc::clone(&state);
+        target_btn.connect_clicked(move |_| {
+            st.borrow_mut().cycle_target_window();
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let entry_ref = entry.clone();
+        locate_btn.connect_clicked(move |_| {
+            let text = entry_ref.text();
+            st.borrow_mut().execute_grounded_query(&text);
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        entry.connect_activate(move |e| {
+            let text = e.text();
+            st.borrow_mut().execute_grounded_query(&text);
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        scan_btn.connect_clicked(move |_| {
+            st.borrow_mut().execute_grounded_query("");
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        stop_btn.connect_clicked(move |_| {
+            st.borrow_mut().trigger_emergency_stop();
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        prev_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            if s.session.prev_step() {
+                s.sync_widgets();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        next_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            if s.session.next_step() {
+                s.sync_widgets();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        clear_ann_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            s.session.clear_annotations();
+            s.status_notice = None;
+            s.sync_widgets();
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        help_btn.connect_clicked(move |_| {
+            let s = st.borrow();
+            s.shortcuts_box.set_visible(!s.shortcuts_box.is_visible());
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        clear_shot_btn.connect_clicked(move |_| {
+            let mut s = st.borrow_mut();
+            s.session.loaded_screenshot_path = None;
+            s.session.clear_annotations();
+            s.sync_widgets();
+        });
+    }
+    {
+        let st = Rc::clone(&state);
+        let win_ref = pill_win.clone();
+        shot_btn.connect_clicked(move |_| {
+            open_screenshot_via_portal(&win_ref, Rc::clone(&st));
+        });
+    }
+    {
+        let win_ref = pill_win.clone();
+        let ov_ref = overlay.clone();
+        quit_btn.connect_clicked(move |_| {
+            ov_ref.close();
+            win_ref.close();
+        });
+    }
+
+    // Keyboard controller (`Esc`, `Ctrl+D`, `Ctrl+Tab`, `Ctrl+O`, `?` / `F1`, `Ctrl+Q`)
+    let key_ctrl = gtk4::EventControllerKey::new();
+    {
+        let st = Rc::clone(&state);
+        let win_ref = pill_win.clone();
+        let ov_ref = overlay;
+        let entry_ref = entry;
+        key_ctrl.connect_key_pressed(move |_, key, _code, mods| {
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            if key == gdk::Key::Escape {
+                st.borrow_mut().trigger_emergency_stop();
+                return glib::Propagation::Stop;
+            }
+            if ctrl && (key == gdk::Key::q || key == gdk::Key::Q) {
+                ov_ref.close();
+                win_ref.close();
+                return glib::Propagation::Stop;
+            }
+            if ctrl && key == gdk::Key::Tab {
+                st.borrow_mut().cycle_target_window();
+                return glib::Propagation::Stop;
+            }
+            if ctrl && (key == gdk::Key::d || key == gdk::Key::D) {
+                let mut s = st.borrow_mut();
+                if s.session.active_plan.is_some() {
+                    s.session.clear_annotations();
+                    s.status_notice = None;
+                    s.sync_widgets();
+                } else {
+                    let q = entry_ref.text();
+                    s.execute_grounded_query(&q);
+                }
+                return glib::Propagation::Stop;
+            }
+            if ctrl && (key == gdk::Key::o || key == gdk::Key::O) {
+                open_screenshot_via_portal(&win_ref, Rc::clone(&st));
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::F1 || (key == gdk::Key::question && !entry_ref.has_focus()) {
+                let s = st.borrow();
+                s.shortcuts_box.set_visible(!s.shortcuts_box.is_visible());
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    pill_win.add_controller(key_ctrl);
+
+    // Drain background OCR worker completions without ever blocking the GTK4 event loop.
+    {
+        let st = Rc::clone(&state);
+        glib::timeout_add_local(Duration::from_millis(25), move || {
+            while let Ok(msg) = scan_rx.try_recv() {
+                st.borrow_mut().apply_async_grounding(msg);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // Live polling of Hyprland windows, SensitiveShield, and Omarchy colors.toml
+    {
+        let st = Rc::clone(&state);
+        glib::timeout_add_local(Duration::from_millis(1200), move || {
+            st.borrow_mut().refresh_context_and_theme();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    // Out-of-band UNIX control socket (`waypilot stop` / `waypilot toggle-demo`)
+    if let Some(rx) = spawn_control_listener() {
+        let st = Rc::clone(&state);
+        glib::timeout_add_local(Duration::from_millis(25), move || {
+            while let Ok(cmd) = rx.try_recv() {
+                let mut s = st.borrow_mut();
+                match cmd {
+                    ControlCommand::Stop => s.trigger_emergency_stop(),
+                    ControlCommand::ToggleDemo => {
+                        if s.session.active_plan.is_some() {
+                            s.session.clear_annotations();
+                            s.status_notice = None;
+                            s.sync_widgets();
+                        } else {
+                            s.execute_grounded_query("");
+                        }
+                    }
+                    ControlCommand::Ping => {}
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    pill_win.present();
+}
+
+fn open_screenshot_via_portal(parent: &gtk4::ApplicationWindow, state: Rc<RefCell<UiState>>) {
+    let filter = gtk4::FileFilter::new();
+    filter.set_name(Some("Images (PNG)"));
+    filter.add_mime_type("image/png");
+
+    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk4::FileDialog::builder()
+        .title("Select Local PNG Screenshot for Grounded Inspection")
+        .filters(&filters)
+        .modal(true)
+        .build();
+
+    dialog.open(Some(parent), gio::Cancellable::NONE, move |res| {
+        if let Ok(file) = res
+            && let Some(path) = file.path()
+        {
+            let mut st = state.borrow_mut();
+            st.screenshot_picture.set_file(Some(&file));
+            st.session.loaded_screenshot_path = Some(path.display().to_string());
+            st.execute_grounded_query("");
+        }
+    });
+}

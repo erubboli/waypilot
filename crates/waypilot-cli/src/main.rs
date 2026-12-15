@@ -1,0 +1,304 @@
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use waypilot_core::demo::synthetic_desktop_context;
+use waypilot_core::policy::SensitiveShield;
+use waypilot_grounding::{build_grounded_guidance, inspect_live_window};
+use waypilot_hyprland::doctor::run_doctor;
+use waypilot_hyprland::ipc::query_live_desktop_context;
+use waypilot_ui::app::{GuiLaunchOptions, run_gui};
+use waypilot_ui::control::{ControlCommand, send_control_command};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "waypilot",
+    version,
+    about = "Open-source, Wayland-native, model-independent desktop copilot for Omarchy & Hyprland"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Launch directly in offline synthetic Demo Mode when no subcommand is given.
+    #[arg(long)]
+    demo: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Launch the floating GTK4 layer-shell command HUD and click-through reticle overlay.
+    Gui {
+        /// Use synthetic offline desktop fixture instead of live Hyprland window capture.
+        #[arg(long)]
+        demo: bool,
+        /// Immediately scan the active window and display grounded reticles on startup.
+        #[arg(long, alias = "scan")]
+        show_demo_overlay: bool,
+    },
+    /// Probe Wayland, Hyprland IPC, XDG portals, PipeWire, AT-SPI2, OCR, and Omarchy integration.
+    Doctor {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read current focused window, workspace windows, monitor scale, and Sensitive-Shield status.
+    Context {
+        /// Return offline synthetic demo fixture instead of querying Hyprland.
+        #[arg(long)]
+        demo: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture the active window in memory and run local OCR UI grounding (zero disk writes).
+    Inspect {
+        /// Optional UI label or control query to locate (e.g. "File", "Settings", "ROADMAP").
+        #[arg(short, long, default_value = "")]
+        query: String,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Out-of-band Emergency Stop: immediately clear overlays and revoke active session tasks.
+    Stop,
+    /// Toggle live UI scan overlay on a running Waypilot GUI instance.
+    ToggleDemo,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    match cli.command {
+        None => {
+            let code = run_gui(GuiLaunchOptions {
+                force_demo: cli.demo,
+                auto_start_demo_overlay: false,
+            });
+            ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+        }
+        Some(Commands::Gui {
+            demo,
+            show_demo_overlay,
+        }) => {
+            let code = run_gui(GuiLaunchOptions {
+                force_demo: demo,
+                auto_start_demo_overlay: show_demo_overlay,
+            });
+            ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
+        }
+        Some(Commands::Doctor { json }) => {
+            let report = run_doctor();
+            if json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("Failed to serialize doctor report: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print_human_doctor(&report);
+            }
+            ExitCode::SUCCESS
+        }
+        Some(Commands::Context { demo, json }) => {
+            let ctx = if demo {
+                synthetic_desktop_context()
+            } else {
+                match query_live_desktop_context() {
+                    Ok(live) => live,
+                    Err(err) => {
+                        if !json {
+                            eprintln!(
+                                "Note: Live Hyprland IPC unavailable ({err}); falling back to synthetic demo context."
+                            );
+                        }
+                        synthetic_desktop_context()
+                    }
+                }
+            };
+
+            let shield = SensitiveShield::default();
+            let shield_verdict = ctx
+                .active_window
+                .as_ref()
+                .map(|w| shield.evaluate_window(w));
+
+            if json {
+                let payload = serde_json::json!({
+                    "context": ctx,
+                    "sensitive_shield": shield_verdict,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "Compositor: {} (corner rounding: {}px, demo: {})",
+                    ctx.compositor, ctx.corner_rounding, ctx.demo_mode
+                );
+                if let Some(mon) = &ctx.focused_monitor {
+                    let b = mon.logical_bounds();
+                    println!(
+                        "Focused Monitor: {} ({}x{} px @ {:.2}x -> {:.0}x{:.0} logical, WS {})",
+                        mon.name,
+                        mon.pixel_width,
+                        mon.pixel_height,
+                        mon.scale,
+                        b.width,
+                        b.height,
+                        mon.active_workspace.name
+                    );
+                }
+                if let Some(win) = &ctx.active_window {
+                    println!(
+                        "Active Window: {} · \"{}\" ({} @ {:.0},{:.0} {:.0}x{:.0})",
+                        win.app_id,
+                        win.title,
+                        win.address,
+                        win.bounds.x,
+                        win.bounds.y,
+                        win.bounds.width,
+                        win.bounds.height
+                    );
+                } else {
+                    println!("Active Window: <none>");
+                }
+                println!("Workspace Windows: {}", ctx.workspace_windows.len());
+                if let Some(verdict) = shield_verdict {
+                    println!("Sensitive Shield: {verdict:?}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Some(Commands::Inspect { query, json }) => {
+            let ctx = match query_live_desktop_context() {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("Cannot inspect live window: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let (Some(win), Some(mon)) = (&ctx.active_window, &ctx.focused_monitor) else {
+                eprintln!("No active window or monitor found on current workspace.");
+                return ExitCode::FAILURE;
+            };
+            let shield = SensitiveShield::default();
+            let verdict = shield.evaluate_window(win);
+            if !verdict.is_allowed() {
+                eprintln!("Refusing to inspect protected window: {verdict:?}");
+                return ExitCode::FAILURE;
+            }
+            match inspect_live_window(win, mon, None) {
+                Ok(snapshot) => {
+                    let plan = build_grounded_guidance(&query, &snapshot);
+                    if json {
+                        let out = serde_json::json!({
+                            "snapshot": snapshot,
+                            "guidance_plan": plan,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                    } else {
+                        println!("{}", plan.summary);
+                        for step in &plan.steps {
+                            println!(
+                                "  [{}] {} ({})",
+                                step.index, step.instruction, step.rationale
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("Grounding failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(Commands::Stop) => match send_control_command(&ControlCommand::Stop) {
+            Ok(ack) => {
+                println!("Emergency Stop acknowledged: {ack}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Commands::ToggleDemo) => match send_control_command(&ControlCommand::ToggleDemo) {
+            Ok(ack) => {
+                println!("Scan overlay toggled: {ack}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn print_human_doctor(r: &waypilot_hyprland::doctor::DoctorReport) {
+    println!("=== Waypilot Environment Doctor ===");
+    println!(
+        "OS / Omarchy:     {} {}",
+        if r.omarchy.is_omarchy {
+            "Omarchy"
+        } else {
+            "Linux"
+        },
+        r.omarchy.omarchy_version.as_deref().unwrap_or("")
+    );
+    println!(
+        "Wayland Display:  {}",
+        r.wayland_display.as_deref().unwrap_or("<unset>")
+    );
+    println!(
+        "Desktop Session:  {}",
+        r.xdg_current_desktop.as_deref().unwrap_or("<unset>")
+    );
+    println!(
+        "Hyprland Socket:  signature={} reachable={}",
+        r.hyprland_signature_present, r.hyprland_socket_reachable
+    );
+    println!(
+        "Layer-Shell GTK4: {}",
+        if r.layer_shell_lib_present {
+            "ready"
+        } else {
+            "missing"
+        }
+    );
+    println!(
+        "Portals:          ScreenCast={} Screenshot={} GlobalShortcuts={} FileChooser={} RemoteDesktop={}",
+        r.portals.screencast,
+        r.portals.screenshot,
+        r.portals.global_shortcuts,
+        r.portals.file_chooser,
+        r.portals.remote_desktop
+    );
+    println!(
+        "Perception/A11y:  PipeWire={} AT-SPI2={} TesseractOCR={}",
+        r.pipewire_binary_present, r.atspi_bus_launcher_present, r.tesseract_ocr_present
+    );
+    println!("Interaction Plan: {}", r.recommended_interaction_tier);
+    println!(
+        "Omarchy Theme:    colors.toml={} accent={}",
+        r.omarchy.theme_colors_found, r.omarchy.active_accent
+    );
+    println!(
+        "Detected Agents:  {}",
+        if r.omarchy.detected_provider_binaries.is_empty() {
+            "<none in PATH>".to_string()
+        } else {
+            r.omarchy.detected_provider_binaries.join(", ")
+        }
+    );
+    if !r.warnings.is_empty() {
+        println!("\nNotes:");
+        for w in &r.warnings {
+            println!("  - {w}");
+        }
+    }
+}
