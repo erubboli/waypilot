@@ -1,3 +1,5 @@
+mod share;
+use share::ShareTest;
 use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
@@ -58,6 +60,8 @@ impl Refresh {
 
 struct UiState {
     session: Runtime,
+    share: ShareTest,
+    share_btn: gtk4::Button,
     shield: SensitiveShield,
     context: DesktopContext,
     context_stale: bool,
@@ -211,13 +215,16 @@ impl UiState {
             .map(|win| self.shield.evaluate_window(win))
             .find(|v| !v.is_allowed())
             .unwrap_or(waypilot_core::policy::ShieldVerdict::Allowed);
+        if !verdict.is_allowed() {
+            self.share.stop();
+        }
         self.session.apply_shield(verdict);
     }
 
     /// Runs live grounded UI inspection on the target window (or loaded screenshot),
     /// placing reticles ONLY on controls that actually exist on screen.
     fn execute_grounded_query(&mut self, query: &str) {
-        if self.context_stale {
+        if self.context_stale || self.share.running() {
             return;
         }
         self.check_shield();
@@ -295,12 +302,14 @@ impl UiState {
     }
 
     fn trigger_emergency_stop(&mut self) {
+        self.share.stop();
         self.session.emergency_stop();
         self.status_notice = None;
         self.sync_widgets();
     }
 
     fn sync_widgets(&mut self) {
+        self.render_share();
         // 1. Status dot & compact state chip
         for cls in ["wp-dot-idle", "wp-dot-guiding", "wp-dot-paused"] {
             self.status_dot.remove_css_class(cls);
@@ -340,7 +349,11 @@ impl UiState {
                 self.status_dot.add_css_class("wp-dot-idle");
                 self.phase_chip.set_text("SCANNING");
             }
-            SessionPhase::Idle | SessionPhase::Sharing => {
+            SessionPhase::Sharing => {
+                self.status_dot.add_css_class("wp-dot-guiding");
+                self.phase_chip.set_text("SHARING");
+            }
+            SessionPhase::Idle => {
                 self.status_dot.add_css_class("wp-dot-idle");
                 self.phase_chip.set_text("READY");
             }
@@ -381,6 +394,13 @@ impl UiState {
                     .set_text(self.status_notice.as_deref().unwrap_or(
                         "Press Resume or Ctrl+P to continue. Live targets are scanned again.",
                     ));
+                self.step_nav_box.set_visible(false);
+            }
+            SessionPhase::Sharing => {
+                show_drawer = true;
+                self.guidance_summary
+                    .set_text("Window sharing test · no frames read");
+                self.step_detail_label.set_text("Only the portal-selected window is authorized. Stop sharing before using Scan UI.");
                 self.step_nav_box.set_visible(false);
             }
             SessionPhase::ShieldPaused { reason } => {
@@ -587,6 +607,12 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     prompt_bar.append(&prompt_glyph);
     prompt_bar.append(&entry);
     prompt_bar.append(&locate_btn);
+    let share_btn = gtk4::Button::with_label("Test share");
+    share_btn.set_visible(!options.force_demo);
+    share_btn.set_tooltip_text(Some(
+        "Test single-window portal authorization. No frames are read. Scan UI remains separate.",
+    ));
+    prompt_bar.append(&share_btn);
 
     // ── Row 3: Progressive Disclosure Results Drawer (Hidden when idle!) ───
     let drawer_revealer_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
@@ -679,6 +705,8 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
 
     let state = Rc::new(RefCell::new(UiState {
         session: Runtime::default(),
+        share: ShareTest::default(),
+        share_btn: share_btn.clone(),
         shield: SensitiveShield::default(),
         context_stale: !options.force_demo && initial_ctx.demo_mode,
         context: initial_ctx,
@@ -709,7 +737,13 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     let st = Rc::clone(&state);
     pause_btn.connect_clicked(move |_| st.borrow_mut().toggle_pause());
     let shutdown = Rc::clone(&state);
-    app.connect_shutdown(move |_| shutdown.borrow_mut().session.emergency_stop());
+    app.connect_shutdown(move |_| {
+        let mut s = shutdown.borrow_mut();
+        s.share.stop();
+        s.session.emergency_stop();
+    });
+    let st = Rc::clone(&state);
+    share_btn.connect_clicked(move |_| UiState::toggle_share(&st));
 
     if options.auto_start_demo_overlay {
         let st = Rc::clone(&state);
@@ -951,6 +985,7 @@ fn request_refresh(state: &Rc<RefCell<UiState>>, invalidate: bool) {
             } else {
                 s.context_stale = true;
                 s.session.invalidate_desktop();
+                s.share.stop();
                 s.status_notice = Some("Desktop unavailable. Waiting for Hyprland…".into());
                 s.sync_widgets();
             }
@@ -960,6 +995,9 @@ fn request_refresh(state: &Rc<RefCell<UiState>>, invalidate: bool) {
 }
 
 fn open_screenshot_via_portal(parent: &gtk4::ApplicationWindow, state: Rc<RefCell<UiState>>) {
+    if state.borrow().share.running() {
+        return;
+    }
     let filter = gtk4::FileFilter::new();
     filter.set_name(Some("Images (PNG)"));
     filter.add_mime_type("image/png");

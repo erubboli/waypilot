@@ -118,6 +118,17 @@ impl Runtime {
         self.state.apply_shield(verdict);
     }
 
+    pub fn sharing_started(&mut self) {
+        if !matches!(self.state.phase, SessionPhase::ShieldPaused { .. }) {
+            self.clear_annotations();
+            self.state.start_sharing();
+        }
+    }
+
+    pub fn sharing_ended(&mut self) {
+        self.state.end_sharing();
+    }
+
     pub fn emergency_stop(&mut self) {
         self.pending = None;
         self.live_target = None;

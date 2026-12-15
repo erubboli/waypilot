@@ -1,6 +1,7 @@
 //! Explicit, in-memory capture. Backends are chosen by the caller, never by fallback.
 mod frame;
 mod grim;
+pub mod portal;
 pub use frame::{Frame, parse_ppm_p6};
 pub use grim::{GrimRegion, capture_window_ppm_ephemeral};
 use waypilot_core::context::LogicalRect;
