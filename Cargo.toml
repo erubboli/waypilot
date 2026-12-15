@@ -4,6 +4,7 @@ members = [
     "crates/waypilot-core",
     "crates/waypilot-grounding",
     "crates/waypilot-hyprland",
+    "crates/waypilot-runtime",
     "crates/waypilot-ui",
     "crates/waypilot-cli",
 ]

@@ -1,0 +1,9 @@
+[package]
+name = "waypilot-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+waypilot-core = { path = "../waypilot-core" }
+waypilot-grounding = { path = "../waypilot-grounding" }

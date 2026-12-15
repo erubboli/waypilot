@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+mod worker;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
+pub use worker::Cancellation;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -17,6 +18,8 @@ use waypilot_core::policy::UntrustedObservation;
 
 #[derive(Debug, Error)]
 pub enum GroundingError {
+    #[error("Inspection cancelled")]
+    Cancelled,
     #[error("Target window has invalid dimensions ({0}x{1})")]
     InvalidWindowBounds(f64, f64),
     #[error("Screen capture (`grim`) failed: {0}")]
@@ -74,6 +77,23 @@ pub fn clear_ephemeral_tile_cache() {
     if let Ok(mut guard) = tile_cache().lock() {
         guard.clear();
     }
+}
+
+fn cache_tile(
+    cancel: &Cancellation,
+    hash: u64,
+    words: &[RawTsvWord],
+) -> Result<(), GroundingError> {
+    if let Ok(mut map) = tile_cache().lock() {
+        // Stop cancels before clearing under this same lock. Check inside it
+        // so a late worker can never publish entries after the clear.
+        cancel.check()?;
+        if map.len() >= 64 {
+            map.clear();
+        }
+        map.insert(hash, words.to_vec());
+    }
+    Ok(())
 }
 
 fn fnv1a_hash_tile(width: u32, height: u32, pixels: &[u8]) -> u64 {
@@ -169,6 +189,13 @@ pub fn rgb_to_ocr_grayscale(rgb: &[u8]) -> Vec<u8> {
 /// Captures only `window_bounds` into an ephemeral uncompressed `P6` PPM buffer via `grim -t ppm`
 /// (zero zlib PNG compression latency, zero disk writes).
 pub fn capture_window_ppm_ephemeral(window_bounds: LogicalRect) -> Result<Vec<u8>, GroundingError> {
+    capture_window(window_bounds, &Cancellation::default())
+}
+
+fn capture_window(
+    window_bounds: LogicalRect,
+    cancel: &Cancellation,
+) -> Result<Vec<u8>, GroundingError> {
     let x = window_bounds.x.round() as i32;
     let y = window_bounds.y.round() as i32;
     let w = window_bounds.width.round() as i32;
@@ -181,13 +208,11 @@ pub fn capture_window_ppm_ephemeral(window_bounds: LogicalRect) -> Result<Vec<u8
     }
 
     let geometry = format!("{x},{y} {w}x{h}");
-    let output = Command::new("grim")
-        .args(["-t", "ppm", "-g", &geometry, "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| GroundingError::CaptureFailed(e.to_string()))?;
+    let output = cancel.run(
+        Command::new("grim").args(["-t", "ppm", "-g", &geometry, "-"]),
+        None,
+        GroundingError::CaptureFailed,
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -201,41 +226,28 @@ pub fn capture_window_ppm_ephemeral(window_bounds: LogicalRect) -> Result<Vec<u8
 }
 
 /// Runs a single single-threaded (`OMP_THREAD_LIMIT=1`) Tesseract TSV pass on an in-memory image.
-fn run_single_tesseract_tsv(image_bytes: &[u8], psm: &str) -> Result<String, GroundingError> {
-    let mut child = Command::new("tesseract")
-        .env("OMP_THREAD_LIMIT", "1")
-        .args([
-            "stdin",
-            "stdout",
-            "-l",
-            "eng",
-            "--psm",
-            psm,
-            "-c",
-            "tessedit_do_invert=0",
-            "tsv",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| GroundingError::OcrFailed(e.to_string()))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| GroundingError::OcrFailed("failed to open tesseract stdin".into()))?;
-
-    let output = thread::scope(|s| {
-        let writer = s.spawn(move || {
-            let _ = stdin.write_all(image_bytes);
-            drop(stdin);
-        });
-        let out = child.wait_with_output();
-        let _ = writer.join();
-        out
-    })
-    .map_err(|e| GroundingError::OcrFailed(e.to_string()))?;
+fn run_single_tesseract_tsv(
+    image_bytes: &[u8],
+    psm: &str,
+    cancel: &Cancellation,
+) -> Result<String, GroundingError> {
+    let output = cancel.run(
+        Command::new("tesseract")
+            .env("OMP_THREAD_LIMIT", "1")
+            .args([
+                "stdin",
+                "stdout",
+                "-l",
+                "eng",
+                "--psm",
+                psm,
+                "-c",
+                "tessedit_do_invert=0",
+                "tsv",
+            ]),
+        Some(image_bytes),
+        GroundingError::OcrFailed,
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -470,6 +482,7 @@ struct TileJob {
 /// Runs parallel 2D-tiled PGM OCR across available CPU cores with FNV-1a per-tile caching.
 /// Drops a dense 384-label 4K dark-theme window scan from ~15.8s down to ~1.0s cold and <15ms warm!
 fn run_parallel_tiled_grayscale_ocr(
+    cancel: &Cancellation,
     gray: &[u8],
     dims: (u32, u32),
 ) -> Result<(Vec<RawTsvWord>, usize, usize), GroundingError> {
@@ -498,10 +511,11 @@ fn run_parallel_tiled_grayscale_ocr(
     let mut cached_tiles = 0usize;
 
     {
-        let cache_guard = tile_cache().lock().ok();
+        cancel.check()?;
         let mut tid = 0usize;
         for r in 0..rows {
             for c in 0..cols {
+                cancel.check()?;
                 let x0 = (c * tw).saturating_sub(if c > 0 { ox } else { 0 });
                 let x1 = ((c + 1) * tw + if c + 1 < cols { ox } else { 0 }).min(w);
                 let y0 = (r * th).saturating_sub(if r > 0 { oy } else { 0 });
@@ -518,12 +532,14 @@ fn run_parallel_tiled_grayscale_ocr(
                 let pixel_slice = &pgm[header.len()..];
                 let hash = fnv1a_hash_tile(cw as u32, ch as u32, pixel_slice);
 
-                if let Some(ref map) = cache_guard
-                    && let Some(hit) = map.get(&hash)
-                {
+                let hit = tile_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|map| map.get(&hash).cloned());
+                if let Some(hit) = hit {
                     cached_tiles += 1;
                     // Re-anchor cached tile-local words to `(x0, y0)`.
-                    for mut word in hit.clone() {
+                    for mut word in hit {
                         word.block_key.0 = tid;
                         word.left += x0 as f64;
                         word.top += y0 as f64;
@@ -565,7 +581,7 @@ fn run_parallel_tiled_grayscale_ocr(
             .map(|job| {
                 s.spawn(move || {
                     let pgm = job.pgm_bytes.unwrap();
-                    let tsv = run_single_tesseract_tsv(&pgm, "6")?;
+                    let tsv = run_single_tesseract_tsv(&pgm, "6", cancel)?;
                     // Parse in tile-local coordinates `(0, 0)` first so tile cache stays position-independent!
                     let local_words = parse_raw_tsv_words(
                         &tsv,
@@ -589,27 +605,13 @@ fn run_parallel_tiled_grayscale_ocr(
             .collect()
     });
 
-    if let Ok(mut map) = tile_cache().lock() {
-        if map.len() > 64 {
-            map.clear();
-        }
-        for res in fresh_results {
-            let (hash, x0, y0, local_words) = res?;
-            map.insert(hash, local_words.clone());
-            for mut w in local_words {
-                w.left += x0 as f64;
-                w.top += y0 as f64;
-                cached_words_all.push(w);
-            }
-        }
-    } else {
-        for res in fresh_results {
-            let (_hash, x0, y0, local_words) = res?;
-            for mut w in local_words {
-                w.left += x0 as f64;
-                w.top += y0 as f64;
-                cached_words_all.push(w);
-            }
+    for res in fresh_results {
+        let (hash, x0, y0, local_words) = res?;
+        cache_tile(cancel, hash, &local_words)?;
+        for mut w in local_words {
+            w.left += x0 as f64;
+            w.top += y0 as f64;
+            cached_words_all.push(w);
         }
     }
 
@@ -623,11 +625,21 @@ pub fn inspect_live_window(
     monitor: &MonitorInfo,
     hud_exclusion: Option<LogicalRect>,
 ) -> Result<GroundingSnapshot, GroundingError> {
+    inspect_live_cancellable(window, monitor, hud_exclusion, &Cancellation::default())
+}
+
+pub fn inspect_live_cancellable(
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+    hud_exclusion: Option<LogicalRect>,
+    cancel: &Cancellation,
+) -> Result<GroundingSnapshot, GroundingError> {
     let started = Instant::now();
-    let ppm = capture_window_ppm_ephemeral(window.bounds)?;
+    let ppm = capture_window(window.bounds, cancel)?;
     let (w, h, rgb) = parse_ppm_p6(&ppm).ok_or(GroundingError::InvalidImageHeader)?;
     let gray = rgb_to_ocr_grayscale(rgb);
-    let (raw_words, cached_tiles, total_tiles) = run_parallel_tiled_grayscale_ocr(&gray, (w, h))?;
+    let (raw_words, cached_tiles, total_tiles) =
+        run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
     let elements =
         finalize_words_to_elements(raw_words, (w, h), window.bounds, monitor, hud_exclusion);
 
@@ -648,10 +660,20 @@ pub fn inspect_local_png_file(
     target_bounds: LogicalRect,
     monitor: &MonitorInfo,
 ) -> Result<GroundingSnapshot, GroundingError> {
+    inspect_png_cancellable(path, target_bounds, monitor, &Cancellation::default())
+}
+
+pub fn inspect_png_cancellable(
+    path: &Path,
+    target_bounds: LogicalRect,
+    monitor: &MonitorInfo,
+    cancel: &Cancellation,
+) -> Result<GroundingSnapshot, GroundingError> {
+    cancel.check()?;
     let started = Instant::now();
     let png = fs::read(path)?;
     let dims = parse_png_dimensions(&png).ok_or(GroundingError::InvalidImageHeader)?;
-    let tsv = run_single_tesseract_tsv(&png, "11")?;
+    let tsv = run_single_tesseract_tsv(&png, "11", cancel)?;
     let elements = parse_and_merge_tsv_elements(&tsv, dims, target_bounds, monitor, None);
 
     Ok(GroundingSnapshot {
@@ -903,12 +925,44 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        Cancellation, GroundingError, Instant, cache_tile, clear_ephemeral_tile_cache,
+        run_parallel_tiled_grayscale_ocr, tile_cache,
+    };
     use waypilot_core::context::{LogicalRect, MonitorInfo, WorkspaceInfo};
 
     use super::{
         GroundingSnapshot, build_grounded_guidance, parse_and_merge_tsv_elements,
         parse_png_dimensions, parse_ppm_p6, rgb_to_ocr_grayscale,
     };
+
+    #[test]
+    fn stopped_worker_cannot_repopulate_cache() {
+        let cancel = Cancellation::default();
+        cache_tile(&cancel, 42, &[]).unwrap();
+        cancel.cancel();
+        clear_ephemeral_tile_cache();
+        assert!(matches!(
+            cache_tile(&cancel, 42, &[]),
+            Err(GroundingError::Cancelled)
+        ));
+        assert!(tile_cache().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires Tesseract; run separately in release mode"]
+    fn synthetic_4k_tile_timings() {
+        let cancel = Cancellation::default();
+        let gray = vec![255; 3840 * 2160];
+        clear_ephemeral_tile_cache();
+        for expected_hits in [0, 16] {
+            let start = Instant::now();
+            let (_, hits, tiles) =
+                run_parallel_tiled_grayscale_ocr(&cancel, &gray, (3840, 2160)).unwrap();
+            eprintln!("blank 4K: {hits}/{tiles} cached, {:?}", start.elapsed());
+            assert_eq!(hits, expected_hits);
+        }
+    }
 
     fn test_monitor() -> MonitorInfo {
         MonitorInfo {

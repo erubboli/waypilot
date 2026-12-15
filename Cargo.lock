@@ -895,6 +895,7 @@ dependencies = [
 name = "waypilot-hyprland"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
  "serde",
  "serde_json",
  "thiserror",
@@ -902,17 +903,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "waypilot-runtime"
+version = "0.1.0"
+dependencies = [
+ "waypilot-core",
+ "waypilot-grounding",
+]
+
+[[package]]
 name = "waypilot-ui"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "gtk4",
  "pkg-config",
  "serde",
  "serde_json",
  "thiserror",
  "waypilot-core",
- "waypilot-grounding",
  "waypilot-hyprland",
+ "waypilot-runtime",
 ]
 
 [[package]]

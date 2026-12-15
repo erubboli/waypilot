@@ -1,11 +1,9 @@
 use std::cell::RefCell;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Sender};
-use std::thread;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -13,13 +11,10 @@ use gtk4::prelude::*;
 use waypilot_core::context::{DesktopContext, LogicalRect, MonitorInfo, WindowInfo};
 use waypilot_core::demo::{synthetic_desktop_context, synthetic_guidance_plan};
 use waypilot_core::policy::SensitiveShield;
-use waypilot_core::session::{SessionCoordinator, SessionPhase};
+use waypilot_core::session::SessionPhase;
 use waypilot_core::theme::OmarchyTheme;
-use waypilot_grounding::{
-    GroundingSnapshot, build_grounded_guidance, clear_ephemeral_tile_cache, inspect_live_window,
-    inspect_local_png_file,
-};
 use waypilot_hyprland::ipc::query_live_desktop_context;
+use waypilot_runtime::{Resume, Runtime};
 
 use crate::control::{ControlCommand, control_socket_path, spawn_control_listener};
 use crate::layer_shell::{self, Edge, KeyboardMode, Layer};
@@ -31,21 +26,47 @@ pub struct GuiLaunchOptions {
     pub auto_start_demo_overlay: bool,
 }
 
-struct AsyncGroundingResult {
-    req_gen: u64,
-    query: String,
-    outcome: Result<GroundingSnapshot, String>,
+#[derive(Default, PartialEq, Eq)]
+enum Refresh {
+    #[default]
+    Idle,
+    Running,
+    Superseded,
+}
+
+impl Refresh {
+    fn request(&mut self, invalidate: bool) -> bool {
+        if *self == Self::Idle {
+            *self = Self::Running;
+            return true;
+        }
+        if invalidate {
+            *self = Self::Superseded;
+        }
+        false
+    }
+
+    fn accept_snapshot(&mut self) -> bool {
+        if *self == Self::Superseded {
+            *self = Self::Running;
+            return false;
+        }
+        *self = Self::Idle;
+        true
+    }
 }
 
 struct UiState {
-    session: SessionCoordinator,
+    session: Runtime,
     shield: SensitiveShield,
     context: DesktopContext,
+    context_stale: bool,
+    refresh: Refresh,
+    pause_btn: gtk4::Button,
     /// Optional user-pinned target window address (cycles with Target button or `Ctrl+Tab`).
     pinned_window_address: Option<String>,
     force_demo: bool,
     status_notice: Option<String>,
-    scan_tx: Sender<AsyncGroundingResult>,
     theme: OmarchyTheme,
     css_provider: gtk4::CssProvider,
     overlay: AnnotationOverlay,
@@ -120,22 +141,43 @@ impl UiState {
         self.pinned_window_address = next_pin;
         self.session.clear_annotations();
         self.status_notice = None;
-        if let Some(win) = self.selected_window() {
-            let verdict = self.shield.evaluate_window(&win);
-            self.session.apply_shield(verdict);
+        self.check_shield();
+        self.sync_widgets();
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.session.state().phase == SessionPhase::Paused {
+            if self.context_stale {
+                return;
+            }
+            self.check_shield();
+            let win = self.selected_window();
+            match self.session.resume(win.as_ref()) {
+                Resume::Rescan(query) => return self.execute_grounded_query(&query),
+                Resume::Restored => self.status_notice = None,
+                Resume::Unavailable => {
+                    self.status_notice =
+                        Some("Return to the original window before resuming.".into())
+                }
+            }
+        } else if self.session.pause() {
+            self.status_notice = None;
         }
         self.sync_widgets();
     }
 
-    fn refresh_context_and_theme(&mut self) {
-        let next_ctx = if self.force_demo {
-            synthetic_desktop_context()
-        } else {
-            query_live_desktop_context().unwrap_or_else(|_| synthetic_desktop_context())
-        };
-
+    fn apply_context(&mut self, next_ctx: DesktopContext) {
+        if self.context_stale {
+            self.status_notice = None;
+        }
+        self.context_stale = false;
         let corner_rounding = next_ctx.corner_rounding;
+        let previous = self.selected_window();
+        let monitors_changed = self.context.monitors != next_ctx.monitors;
         self.context = next_ctx;
+        if monitors_changed || previous != self.selected_window() {
+            self.session.invalidate_desktop();
+        }
 
         // Clear stale pin if that window closed.
         if let Some(addr) = &self.pinned_window_address
@@ -148,11 +190,7 @@ impl UiState {
             self.pinned_window_address = None;
         }
 
-        if let Some(win) = self.selected_window() {
-            let verdict = self.shield.evaluate_window(&win);
-            self.session.apply_shield(verdict);
-        }
-
+        self.check_shield();
         let next_theme = OmarchyTheme::load_from_path_or_default(None, corner_rounding);
         if next_theme != self.theme {
             self.css_provider.load_from_string(&next_theme.to_gtk_css());
@@ -163,10 +201,30 @@ impl UiState {
         self.sync_widgets();
     }
 
+    fn check_shield(&mut self) {
+        let selected = self.selected_window();
+        let verdict = self
+            .context
+            .active_window
+            .iter()
+            .chain(selected.iter())
+            .map(|win| self.shield.evaluate_window(win))
+            .find(|v| !v.is_allowed())
+            .unwrap_or(waypilot_core::policy::ShieldVerdict::Allowed);
+        self.session.apply_shield(verdict);
+    }
+
     /// Runs live grounded UI inspection on the target window (or loaded screenshot),
     /// placing reticles ONLY on controls that actually exist on screen.
     fn execute_grounded_query(&mut self, query: &str) {
-        if matches!(self.session.phase, SessionPhase::ShieldPaused { .. }) {
+        if self.context_stale {
+            return;
+        }
+        self.check_shield();
+        if matches!(
+            self.session.state().phase,
+            SessionPhase::ShieldPaused { .. }
+        ) {
             self.sync_widgets();
             return;
         }
@@ -190,36 +248,24 @@ impl UiState {
                     (b.width, b.height)
                 })
                 .unwrap_or((1920.0, 1080.0));
-            let req_gen = self.session.begin_thinking();
-            let plan = synthetic_guidance_plan(query, mon_size);
-            let _ = self.session.apply_plan(req_gen, plan);
+            self.session
+                .show_demo(synthetic_guidance_plan(query, mon_size));
             self.sync_widgets();
             return;
         }
 
         // 2. If user loaded a local screenshot file via Ctrl+O, ground asynchronously against that image.
         if let (Some(shot_path), Some(mon)) = (
-            self.session.loaded_screenshot_path.clone(),
+            self.session.state().loaded_screenshot_path.clone(),
             target_mon.clone(),
         ) {
-            let req_gen = self.session.begin_thinking();
-            self.sync_widgets();
             let bounds = target_win
                 .as_ref()
                 .map(|w| w.bounds)
                 .unwrap_or_else(|| mon.logical_bounds());
-            let tx = self.scan_tx.clone();
-            let q_owned = query.to_string();
-            let path_buf = PathBuf::from(shot_path);
-            thread::spawn(move || {
-                let outcome = inspect_local_png_file(Path::new(&path_buf), bounds, &mon)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(AsyncGroundingResult {
-                    req_gen,
-                    query: q_owned,
-                    outcome,
-                });
-            });
+            self.session
+                .inspect_png(query.into(), shot_path.into(), bounds, mon);
+            self.sync_widgets();
             return;
         }
 
@@ -243,43 +289,13 @@ impl UiState {
             108.0,
         ));
 
-        let req_gen = self.session.begin_thinking();
-        self.sync_widgets();
-
-        let tx = self.scan_tx.clone();
-        let q_owned = query.to_string();
-        thread::spawn(move || {
-            // Brief 35ms settle so Hyprland composites a clean frame after old reticles hide.
-            thread::sleep(Duration::from_millis(35));
-            let outcome = inspect_live_window(&win, &mon, hud_exclusion).map_err(|e| e.to_string());
-            let _ = tx.send(AsyncGroundingResult {
-                req_gen,
-                query: q_owned,
-                outcome,
-            });
-        });
-    }
-
-    fn apply_async_grounding(&mut self, msg: AsyncGroundingResult) {
-        if msg.req_gen != self.session.generation() {
-            return;
-        }
-        match msg.outcome {
-            Ok(snapshot) => {
-                let plan = build_grounded_guidance(&msg.query, &snapshot);
-                let _ = self.session.apply_plan(msg.req_gen, plan);
-            }
-            Err(err) => {
-                self.session.phase = SessionPhase::Idle;
-                self.status_notice = Some(format!("Inspection error: {err}"));
-            }
-        }
+        self.session
+            .inspect_live(query.into(), win, mon, hud_exclusion);
         self.sync_widgets();
     }
 
     fn trigger_emergency_stop(&mut self) {
         self.session.emergency_stop();
-        clear_ephemeral_tile_cache();
         self.status_notice = None;
         self.sync_widgets();
     }
@@ -293,7 +309,18 @@ impl UiState {
             self.phase_chip.remove_css_class(cls);
         }
 
-        match &self.session.phase {
+        let session = self.session.state();
+        let paused = session.phase == SessionPhase::Paused;
+        self.pause_btn
+            .set_visible(paused || session.phase == SessionPhase::Guiding);
+        self.pause_btn.set_sensitive(!paused || !self.context_stale);
+        self.pause_btn
+            .set_label(if paused { "Resume" } else { "Pause" });
+        match &session.phase {
+            SessionPhase::Paused => {
+                self.status_dot.add_css_class("wp-dot-paused");
+                self.phase_chip.set_text("PAUSED");
+            }
             SessionPhase::Guiding => {
                 self.status_dot.add_css_class("wp-dot-guiding");
                 self.phase_chip.add_css_class("wp-state-chip-guiding");
@@ -337,11 +364,25 @@ impl UiState {
             }
             None => "󰖯 No target window ▾".into(),
         };
-        self.target_btn.set_label(&target_label);
+        self.target_btn.set_label(if self.context_stale {
+            "Updating desktop…"
+        } else {
+            &target_label
+        });
+        self.target_btn.set_sensitive(!self.context_stale);
 
         // 3. Progressive disclosure drawer: ONLY visible when there is active output!
         let mut show_drawer = false;
-        match &self.session.phase {
+        match &session.phase {
+            SessionPhase::Paused => {
+                show_drawer = true;
+                self.guidance_summary.set_text("Guidance paused");
+                self.step_detail_label
+                    .set_text(self.status_notice.as_deref().unwrap_or(
+                        "Press Resume or Ctrl+P to continue. Live targets are scanned again.",
+                    ));
+                self.step_nav_box.set_visible(false);
+            }
             SessionPhase::ShieldPaused { reason } => {
                 show_drawer = true;
                 self.guidance_summary
@@ -366,15 +407,15 @@ impl UiState {
                 self.step_nav_box.set_visible(false);
             }
             _ => {
-                if let Some(plan) = &self.session.active_plan {
+                if let Some(plan) = &session.active_plan {
                     show_drawer = true;
                     self.guidance_summary.set_text(&plan.summary);
-                    if let Some(step) = plan.steps.get(self.session.current_step_idx) {
+                    if let Some(step) = plan.steps.get(session.current_step_idx) {
                         self.step_detail_label
                             .set_text(&format!("{}  —  {}", step.instruction, step.rationale));
                         self.step_counter_label.set_text(&format!(
                             "{} / {}",
-                            self.session.current_step_idx + 1,
+                            session.current_step_idx + 1,
                             plan.steps.len()
                         ));
                         self.step_nav_box.set_visible(true);
@@ -395,7 +436,7 @@ impl UiState {
         self.drawer_revealer_box.set_visible(show_drawer);
 
         // 4. Optional ephemeral local screenshot preview
-        if let Some(path) = &self.session.loaded_screenshot_path {
+        if let Some(path) = &session.loaded_screenshot_path {
             self.screenshot_name_label
                 .set_text(&format!("󰄀 Ephemeral shot: {path}"));
             self.screenshot_box.set_visible(true);
@@ -405,7 +446,7 @@ impl UiState {
         }
 
         // 5. Update 100% click-through reticle overlay
-        let active_anns = self.session.current_annotations().to_vec();
+        let active_anns = session.current_annotations().to_vec();
         self.overlay.set_annotations(active_anns);
     }
 }
@@ -585,6 +626,10 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     drawer_revealer_box.append(&guidance_summary);
     drawer_revealer_box.append(&step_detail_label);
     drawer_revealer_box.append(&step_nav_box);
+    let pause_btn = gtk4::Button::with_label("Pause");
+    pause_btn.add_css_class("wp-ghost-btn");
+    pause_btn.set_halign(gtk4::Align::Start);
+    drawer_revealer_box.append(&pause_btn);
     drawer_revealer_box.set_visible(false);
 
     // ── Optional Ephemeral Screenshot Preview ──────────────────────────────
@@ -617,7 +662,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     let key_div = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     key_div.add_css_class("wp-divider");
     let shortcuts_label = gtk4::Label::new(Some(
-        "Esc Stop & Clear  ·  Enter Locate  ·  Ctrl+D Scan UI  ·  Ctrl+Tab Switch Window  ·  Ctrl+O Load Shot  ·  Ctrl+Q Quit",
+        "Esc Stop & Clear  ·  Enter Locate  ·  Ctrl+D Scan UI  ·  Ctrl+P Pause/Resume  ·  Ctrl+Tab Switch Window  ·  Ctrl+O Load Shot  ·  Ctrl+Q Quit",
     ));
     shortcuts_label.add_css_class("wp-drawer-detail");
     shortcuts_label.set_xalign(0.0);
@@ -632,16 +677,16 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     shell.append(&shortcuts_box);
     pill_win.set_child(Some(&shell));
 
-    let (scan_tx, scan_rx) = mpsc::channel::<AsyncGroundingResult>();
-
     let state = Rc::new(RefCell::new(UiState {
-        session: SessionCoordinator::new(),
+        session: Runtime::default(),
         shield: SensitiveShield::default(),
+        context_stale: !options.force_demo && initial_ctx.demo_mode,
         context: initial_ctx,
+        refresh: Refresh::default(),
+        pause_btn: pause_btn.clone(),
         pinned_window_address: None,
         force_demo: options.force_demo,
         status_notice: None,
-        scan_tx,
         theme: initial_theme,
         css_provider,
         overlay: overlay.clone(),
@@ -659,13 +704,21 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         shortcuts_box,
     }));
 
+    state.borrow_mut().check_shield();
     state.borrow_mut().sync_widgets();
+    let st = Rc::clone(&state);
+    pause_btn.connect_clicked(move |_| st.borrow_mut().toggle_pause());
+    let shutdown = Rc::clone(&state);
+    app.connect_shutdown(move |_| shutdown.borrow_mut().session.emergency_stop());
 
     if options.auto_start_demo_overlay {
         let st = Rc::clone(&state);
         // Delay slightly so layer-shell maps cleanly before initial live window scan.
         glib::timeout_add_local_once(Duration::from_millis(120), move || {
-            st.borrow_mut().execute_grounded_query("");
+            let mut s = st.borrow_mut();
+            if s.session.state().generation() == 0 {
+                s.execute_grounded_query("");
+            }
         });
     }
 
@@ -741,8 +794,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         let st = Rc::clone(&state);
         clear_shot_btn.connect_clicked(move |_| {
             let mut s = st.borrow_mut();
-            s.session.loaded_screenshot_path = None;
-            s.session.clear_annotations();
+            s.session.set_screenshot(None);
             s.sync_widgets();
         });
     }
@@ -780,13 +832,17 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
                 win_ref.close();
                 return glib::Propagation::Stop;
             }
+            if ctrl && matches!(key, gdk::Key::p | gdk::Key::P) {
+                st.borrow_mut().toggle_pause();
+                return glib::Propagation::Stop;
+            }
             if ctrl && key == gdk::Key::Tab {
                 st.borrow_mut().cycle_target_window();
                 return glib::Propagation::Stop;
             }
             if ctrl && (key == gdk::Key::d || key == gdk::Key::D) {
                 let mut s = st.borrow_mut();
-                if s.session.active_plan.is_some() {
+                if s.session.state().active_plan.is_some() {
                     s.session.clear_annotations();
                     s.status_notice = None;
                     s.sync_widgets();
@@ -814,21 +870,30 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     {
         let st = Rc::clone(&state);
         glib::timeout_add_local(Duration::from_millis(25), move || {
-            while let Ok(msg) = scan_rx.try_recv() {
-                st.borrow_mut().apply_async_grounding(msg);
+            let mut s = st.borrow_mut();
+            if let Some(result) = s.session.poll() {
+                s.status_notice = result.err().map(|err| format!("Inspection error: {err}"));
+                s.sync_widgets();
             }
             glib::ControlFlow::Continue
         });
     }
 
-    // Live polling of Hyprland windows, SensitiveShield, and Omarchy colors.toml
-    {
+    if !options.force_demo {
         let st = Rc::clone(&state);
-        glib::timeout_add_local(Duration::from_millis(1200), move || {
-            st.borrow_mut().refresh_context_and_theme();
-            glib::ControlFlow::Continue
+        let mut events = waypilot_hyprland::events::subscribe();
+        glib::spawn_future_local(async move {
+            while events.next().await.is_some() {
+                request_refresh(&st, true);
+            }
         });
     }
+    // Reconcile missed events and geometry changes not emitted by the compositor.
+    let st = Rc::clone(&state);
+    glib::timeout_add_local(Duration::from_millis(1200), move || {
+        request_refresh(&st, false);
+        glib::ControlFlow::Continue
+    });
 
     // Out-of-band UNIX control socket (`waypilot stop` / `waypilot toggle-demo`)
     if let Some(rx) = spawn_control_listener() {
@@ -839,7 +904,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
                 match cmd {
                     ControlCommand::Stop => s.trigger_emergency_stop(),
                     ControlCommand::ToggleDemo => {
-                        if s.session.active_plan.is_some() {
+                        if s.session.state().active_plan.is_some() {
                             s.session.clear_annotations();
                             s.status_notice = None;
                             s.sync_widgets();
@@ -857,6 +922,43 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     pill_win.present();
 }
 
+/// Invalidate immediately, then query off the GTK thread. A newer push event
+/// makes an in-flight snapshot obsolete; never briefly render it on the way back.
+fn request_refresh(state: &Rc<RefCell<UiState>>, invalidate: bool) {
+    let mut s = state.borrow_mut();
+    if s.force_demo {
+        s.apply_context(synthetic_desktop_context());
+        return;
+    }
+    if invalidate {
+        s.context_stale = true;
+        s.session.invalidate_desktop();
+        s.sync_widgets();
+    }
+    if !s.refresh.request(invalidate) {
+        return;
+    }
+    let state = Rc::clone(state);
+    glib::spawn_future_local(async move {
+        loop {
+            let result = gio::spawn_blocking(query_live_desktop_context).await;
+            let mut s = state.borrow_mut();
+            if !s.refresh.accept_snapshot() {
+                continue;
+            }
+            if let Ok(Ok(context)) = result {
+                s.apply_context(context);
+            } else {
+                s.context_stale = true;
+                s.session.invalidate_desktop();
+                s.status_notice = Some("Desktop unavailable. Waiting for Hyprland…".into());
+                s.sync_widgets();
+            }
+            break;
+        }
+    });
+}
+
 fn open_screenshot_via_portal(parent: &gtk4::ApplicationWindow, state: Rc<RefCell<UiState>>) {
     let filter = gtk4::FileFilter::new();
     filter.set_name(Some("Images (PNG)"));
@@ -871,14 +973,44 @@ fn open_screenshot_via_portal(parent: &gtk4::ApplicationWindow, state: Rc<RefCel
         .modal(true)
         .build();
 
+    let generation = state.borrow().session.state().generation();
     dialog.open(Some(parent), gio::Cancellable::NONE, move |res| {
         if let Ok(file) = res
             && let Some(path) = file.path()
         {
             let mut st = state.borrow_mut();
+            if generation != st.session.state().generation() {
+                return;
+            }
             st.screenshot_picture.set_file(Some(&file));
-            st.session.loaded_screenshot_path = Some(path.display().to_string());
+            st.session.set_screenshot(Some(path.display().to_string()));
             st.execute_grounded_query("");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Refresh;
+
+    #[test]
+    fn push_burst_supersedes_a_snapshot_but_needs_only_one_retry() {
+        let mut refresh = Refresh::default();
+        assert!(refresh.request(false));
+        for _ in 0..10 {
+            assert!(!refresh.request(true));
+        }
+        assert!(!refresh.request(false));
+        assert!(!refresh.accept_snapshot());
+        assert!(refresh.accept_snapshot());
+        assert!(refresh.request(true));
+    }
+
+    #[test]
+    fn slow_refresh_is_not_starved_by_periodic_checks() {
+        let mut refresh = Refresh::default();
+        assert!(refresh.request(true));
+        assert!(!refresh.request(false));
+        assert!(refresh.accept_snapshot());
+    }
 }

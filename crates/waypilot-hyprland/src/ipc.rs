@@ -269,16 +269,12 @@ pub fn query_live_desktop_context() -> Result<DesktopContext, HyprlandError> {
         .or_else(|| monitors.first().cloned());
     let corner_rounding = parse_rounding_option_json(&rounding_raw);
 
-    // Prioritize windows on currently visible workspaces across monitors first.
+    // An empty workspace must never fall back to a hidden window's geometry.
     let active_ws_ids: Vec<i32> = monitors.iter().map(|m| m.active_workspace.id).collect();
-    let mut workspace_windows: Vec<WindowInfo> = all_clients
-        .iter()
+    let workspace_windows: Vec<WindowInfo> = all_clients
+        .into_iter()
         .filter(|w| active_ws_ids.contains(&w.workspace.id))
-        .cloned()
         .collect();
-    if workspace_windows.is_empty() {
-        workspace_windows = all_clients;
-    }
 
     Ok(DesktopContext {
         compositor: "Hyprland".into(),
