@@ -20,13 +20,17 @@ jobs:
         run: |
           pacman -Syu --noconfirm \
             base-devel rust gtk4 gtk4-layer-shell libportal-gtk4 \
-            pipewire libpipewire at-spi2-core tesseract pkgconf git
+            pipewire libpipewire gstreamer gst-plugins-base gst-plugin-pipewire \
+            at-spi2-core tesseract tesseract-data-eng ttf-dejavu pkgconf git
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run unit and integration tests
         run: cargo test --workspace
+      - name: Verify synthetic PipeWire capture and OCR
+        run: cargo test --locked -p waypilot-grounding --test pipewire -- --ignored
+        timeout-minutes: 3
       - name: Smoke test CLI commands
         run: |
           cargo run -p waypilot-cli -- doctor --json

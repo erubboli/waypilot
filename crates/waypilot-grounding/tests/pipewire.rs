@@ -1,0 +1,131 @@
+//! Exercise the actual PipeWire source without a portal, desktop, or camera.
+use std::{
+    os::unix::net::UnixStream,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use waypilot_grounding::{Cancellation, inspect_shared_frame};
+use waypilot_perception::pipewire::WindowStream;
+
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn private(dir: &Path, program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env("XDG_RUNTIME_DIR", dir)
+        .env("PIPEWIRE_RUNTIME_DIR", dir)
+        .env("PIPEWIRE_REMOTE", "pipewire-0");
+    cmd
+}
+
+fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "fixture timed out"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[test]
+#[ignore = "needs PipeWire tools, GStreamer textoverlay, fonts and English Tesseract"]
+fn isolated_pipewire_ocr() {
+    let runtime = tempfile::tempdir().unwrap();
+    let dir = runtime.path();
+    let _daemon = Process(
+        private(dir, "pipewire")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let socket = dir.join("pipewire-0");
+    until(|| socket.exists().then_some(()));
+    let _source = Process(
+        private(dir, "gst-launch-1.0")
+            .args([
+                "-q",
+                "videotestsrc",
+                "pattern=white",
+                "is-live=true",
+                "!",
+                "video/x-raw,format=BGRx,width=640,height=360,framerate=5/1",
+                "!",
+                "textoverlay",
+                "text=EXPORT",
+                "font-desc=Sans 44",
+                "color=0xff000000",
+                "halignment=center",
+                "valignment=center",
+                "!",
+                "pipewiresink",
+                "mode=provide",
+                "stream-properties=props,node.name=waypilot-fixture",
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let node = until(|| {
+        let dump = private(dir, "pw-dump").output().unwrap();
+        let objects: Vec<serde_json::Value> = serde_json::from_slice(&dump.stdout).unwrap();
+        objects
+            .iter()
+            .find(|o| o["info"]["props"]["node.name"] == "waypilot-fixture")?["id"]
+            .as_u64()
+    });
+    let fd = UnixStream::connect(socket).unwrap();
+    let (stream, mut finished) = WindowStream::open(fd.into(), node as u32);
+    // No session manager runs in the fixture. Link only the private test ports.
+    let input = until(|| {
+        let ports = private(dir, "pw-link").arg("-iI").output().unwrap();
+        String::from_utf8(ports.stdout)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .map(str::to_string)
+    });
+    assert!(
+        private(dir, "pw-link")
+            .args(["waypilot-fixture:output_1", &input])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for warm in [false, true] {
+        let frame = until(|| stream.snapshot().ok()).decode().unwrap();
+        assert_eq!(frame.size(), (640, 360));
+        let plan = inspect_shared_frame(frame, "Export", &Cancellation::default()).unwrap();
+        assert!(!plan.steps.is_empty(), "{}", plan.summary);
+        assert!(plan.steps[0].instruction.to_uppercase().contains("EXPORT"));
+        assert!(plan.steps[0].annotations.is_empty());
+        if warm {
+            assert!(
+                plan.summary.contains("1/1 tiles cached"),
+                "{}",
+                plan.summary
+            );
+        }
+    }
+    drop(stream);
+    until(|| finished.try_recv().unwrap()).unwrap();
+    until(|| {
+        private(dir, "pw-link")
+            .arg("-i")
+            .output()
+            .unwrap()
+            .stdout
+            .is_empty()
+            .then_some(())
+    });
+}

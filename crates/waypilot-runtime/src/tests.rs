@@ -64,6 +64,22 @@ fn shield_removes_paused_live_target() {
     assert_eq!(runtime.resume(Some(&window)), Resume::Unavailable);
 }
 
+#[test]
+fn stream_end_cancels_pending_ocr_and_drops_displayed_results() {
+    let mut runtime = Runtime::default();
+    runtime.sharing_started();
+    let token = pending(&mut runtime);
+    runtime.sharing_ended();
+    assert!(token.check().is_err());
+    assert!(runtime.poll().is_none());
+    runtime.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    runtime.sharing_ended();
+    assert!(runtime.state().active_plan.is_none());
+    runtime.emergency_stop();
+    runtime.sharing_ended();
+    assert_eq!(runtime.state().phase, SessionPhase::Stopped);
+}
+
 fn pending(runtime: &mut Runtime) -> Cancellation {
     let (tx, rx) = mpsc::channel();
     runtime.start(move |cancel| {

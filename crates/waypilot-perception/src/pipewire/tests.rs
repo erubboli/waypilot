@@ -1,0 +1,103 @@
+use super::*;
+
+#[test]
+fn normalizes_padded_and_cropped_rows() {
+    let data = [99, 0, 0, 0, 0, 3, 2, 1, 255, 0, 0, 0, 0, 0, 0, 6, 5, 4, 255];
+    let layout = Layout {
+        size: (2, 2),
+        offset: 1,
+        stride: 10,
+        crop: (1, 0, 1, 2),
+        bgr: true,
+    };
+    let frame = layout.unpack(&data).unwrap();
+    assert_eq!(frame.size(), (1, 2));
+    assert_eq!(frame.pixels(), &[1, 2, 3, 4, 5, 6]);
+    let flipped = Layout {
+        offset: 11,
+        stride: -10,
+        bgr: false,
+        ..layout
+    };
+    assert_eq!(flipped.unpack(&data).unwrap().pixels(), &[6, 5, 4, 3, 2, 1]);
+}
+
+#[test]
+fn rejects_truncated_or_inconsistent_layout() {
+    let valid = Layout {
+        size: (2, 1),
+        offset: 0,
+        stride: 8,
+        crop: (0, 0, 2, 1),
+        bgr: false,
+    };
+    assert!(valid.unpack(&[1; 7]).is_err());
+    for bad in [
+        Layout { stride: 4, ..valid },
+        Layout {
+            crop: (1, 0, 2, 1),
+            ..valid
+        },
+        Layout {
+            offset: usize::MAX,
+            ..valid
+        },
+        Layout {
+            crop: (0, 0, 0, 1),
+            ..valid
+        },
+    ] {
+        assert!(bad.unpack(&[0; 8]).is_err());
+    }
+}
+
+#[test]
+fn synthetic_source_negotiates_and_revokes_without_a_desktop() {
+    gst::init().unwrap();
+    let source = gst::ElementFactory::make("videotestsrc")
+        .property("is-live", true)
+        .property_from_str("pattern", "white")
+        .build()
+        .unwrap();
+    let (stream, mut finished) = WindowStream::start(move || Ok((source, None)));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let frame = loop {
+        if let Ok(sample) = stream.snapshot() {
+            break sample.decode().unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(frame.pixels().iter().all(|v| *v >= 250));
+    let outstanding = stream.snapshot().unwrap();
+    stream.revoke();
+    assert!(stream.snapshot().is_err());
+    assert!(matches!(
+        outstanding.decode(),
+        Err(StreamError::Disconnected)
+    ));
+    while finished.try_recv().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn eos_invalidates_the_last_frame() {
+    gst::init().unwrap();
+    let source = gst::ElementFactory::make("videotestsrc")
+        .property("num-buffers", 1i32)
+        .build()
+        .unwrap();
+    let (stream, mut finished) = WindowStream::start(move || Ok((source, None)));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(end) = finished.try_recv().unwrap() {
+            assert!(matches!(end, Err(StreamError::Disconnected)));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(stream.snapshot(), Err(StreamError::Disconnected)));
+}

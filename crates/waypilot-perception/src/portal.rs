@@ -11,6 +11,8 @@ use std::{future::Future, os::fd::OwnedFd, pin::pin};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PortalError {
+    #[error(transparent)]
+    Stream(#[from] crate::pipewire::StreamError),
     #[error("Window sharing cancelled.")]
     Cancelled,
     #[error("The desktop does not support isolated window selection with a hidden cursor.")]
@@ -41,7 +43,7 @@ fn validate(streams: &[(Option<SourceType>, u32)]) -> Result<u32, PortalError> {
 
 /// Runs the consumer only after consent. Stop also interrupts the picker. The
 /// consumer future is dropped before Close, releasing its PipeWire descriptor.
-pub async fn with_window<F: Future<Output = ()>>(
+pub async fn with_window<F: Future<Output = Result<(), crate::pipewire::StreamError>>>(
     stop: impl Future<Output = ()>,
     consume: impl FnOnce(OwnedFd, u32) -> F,
 ) -> Result<(), PortalError> {
@@ -85,7 +87,7 @@ pub async fn with_window<F: Future<Output = ()>>(
                     .collect();
                 let node = validate(&sources)?;
                 let fd = portal.open_pipe_wire_remote(&session).await?;
-                consume(fd, node).await;
+                consume(fd, node).await?;
                 Ok::<_, PortalError>(())
             };
             match select(closed.next(), pin!(open)).await {

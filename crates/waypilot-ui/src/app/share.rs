@@ -1,42 +1,62 @@
-//! Manual portal diagnostic, deliberately separate from region-based OCR.
+//! Portal sharing never falls back to a composited screen region.
 use super::{SessionPhase, UiState};
 use futures_channel::oneshot;
 use gtk4::{glib, prelude::*};
-use std::{cell::RefCell, rc::Rc};
-use waypilot_perception::portal::with_window;
+use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
+};
+use waypilot_perception::{
+    pipewire::{StreamError, WindowStream},
+    portal::with_window,
+};
 
 #[derive(Default)]
-pub(super) enum ShareTest {
+pub(super) enum Share {
     #[default]
-    Idle,
+    Region,
     Selecting(oneshot::Sender<()>),
-    Active(oneshot::Sender<()>),
+    Active(oneshot::Sender<()>, WindowStream),
     Closing,
+    Ended,
 }
 
-impl ShareTest {
+impl Share {
     pub(super) fn running(&self) -> bool {
-        !matches!(self, Self::Idle)
+        matches!(self, Self::Selecting(_) | Self::Active(..) | Self::Closing)
     }
 
-    pub(super) fn stop(&mut self) {
+    fn stop(&mut self) {
         if self.running()
-            && let Self::Selecting(tx) | Self::Active(tx) = std::mem::replace(self, Self::Closing)
+            && let Self::Selecting(tx) | Self::Active(tx, _) =
+                std::mem::replace(self, Self::Closing)
         {
             let _ = tx.send(());
         }
     }
+}
 
-    fn activate(&mut self) {
-        if let Self::Selecting(sender) = std::mem::take(self) {
-            *self = Self::Active(sender);
-        } else {
-            *self = Self::Closing;
+// The portal can revoke the grant independently of the HUD. Stop the worker
+// and invalidate its OCR results before awaiting the D-Bus close response.
+struct Grant(Weak<RefCell<UiState>>);
+impl Drop for Grant {
+    fn drop(&mut self) {
+        if let Some(st) = self.0.upgrade() {
+            let mut s = st.borrow_mut();
+            s.stop_share();
+            s.sync_widgets();
         }
     }
 }
 
 impl UiState {
+    pub(super) fn stop_share(&mut self) {
+        if self.share.running() {
+            self.share.stop();
+            self.session.sharing_ended();
+        }
+    }
+
     pub(super) fn render_share(&self) {
         let blocked = self.context_stale
             || matches!(
@@ -44,24 +64,35 @@ impl UiState {
                 SessionPhase::ShieldPaused { .. }
             );
         let (label, enabled) = match &self.share {
-            ShareTest::Idle => ("Test share", !blocked),
-            ShareTest::Selecting(_) => ("Cancel picker", true),
-            ShareTest::Active(_) => ("Sharing · Stop sharing", true),
-            ShareTest::Closing => ("Closing…", false),
+            Share::Region | Share::Ended => ("Share window", !blocked),
+            Share::Selecting(_) => ("Cancel picker", true),
+            Share::Active(..) => ("Sharing · Stop sharing", true),
+            Share::Closing => ("Closing…", false),
         };
         self.share_btn.set_label(label);
         self.share_btn.set_sensitive(enabled);
-        if matches!(self.share, ShareTest::Active(_)) {
+        if matches!(self.share, Share::Active(..)) {
             self.share_btn.add_css_class("wp-action-btn");
         } else {
             self.share_btn.remove_css_class("wp-action-btn");
         }
     }
 
+    pub(super) fn scan_shared(&mut self, query: &str) {
+        let Share::Active(_, stream) = &self.share else {
+            return;
+        };
+        match stream.snapshot() {
+            Ok(sample) => self.session.inspect_shared(query.into(), sample),
+            Err(err) => self.status_notice = Some(err.to_string()),
+        }
+        self.sync_widgets();
+    }
+
     pub(super) fn toggle_share(state: &Rc<RefCell<Self>>) {
         let mut s = state.borrow_mut();
         if s.share.running() {
-            s.share.stop();
+            s.stop_share();
             s.sync_widgets();
             return;
         }
@@ -72,38 +103,46 @@ impl UiState {
         {
             return;
         }
-        s.session.clear_annotations();
+        s.session.set_screenshot(None);
         s.status_notice = None;
         let (tx, rx) = oneshot::channel();
-        s.share = ShareTest::Selecting(tx);
+        s.share = Share::Selecting(tx);
         s.sync_widgets();
         let state = Rc::downgrade(state);
         glib::spawn_future_local(async move {
+            let weak = state.clone();
             let result = with_window(
                 async {
                     let _ = rx.await;
                 },
-                |fd, _node| async {
-                    if let Some(st) = state.upgrade() {
+                move |fd, node| async move {
+                    let _grant = Grant(weak.clone());
+                    let finished = {
+                        let Some(st) = weak.upgrade() else {
+                            return Ok(());
+                        };
                         let mut s = st.borrow_mut();
-                        s.share.activate();
-                        if matches!(s.share, ShareTest::Active(_)) {
-                            s.session.sharing_started();
-                        }
+                        s.check_shield();
+                        let Share::Selecting(tx) = std::mem::replace(&mut s.share, Share::Closing)
+                        else {
+                            return Ok(());
+                        };
+                        let (stream, finished) = WindowStream::open(fd, node);
+                        s.share = Share::Active(tx, stream);
+                        s.session.sharing_started();
                         s.sync_widgets();
-                    }
-                    // Hold the authorized remote without opening a frame consumer.
-                    let _remote = fd;
-                    std::future::pending::<()>().await;
+                        finished
+                    };
+                    finished.await.unwrap_or(Err(StreamError::Disconnected))
                 },
             )
             .await;
             if let Some(st) = state.upgrade() {
                 let mut s = st.borrow_mut();
-                s.share = ShareTest::Idle;
-                s.session.sharing_ended();
+                s.stop_share();
+                s.share = Share::Ended;
                 s.status_notice = Some(match result {
-                    Ok(()) => "Share test ended. No frames read.".into(),
+                    Ok(()) => "Window sharing ended. Share again or select region mode.".into(),
                     Err(err) => err.to_string(),
                 });
                 s.sync_widgets();
@@ -117,18 +156,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stop_interrupts_picker_and_active_session() {
-        for active in [false, true] {
-            let (tx, mut rx) = oneshot::channel();
-            let mut share = ShareTest::Selecting(tx);
-            if active {
-                share.activate();
-            }
-            assert_eq!(rx.try_recv(), Ok(None));
-            share.stop();
-            assert_eq!(rx.try_recv(), Ok(Some(())));
-            share.activate();
-            assert!(matches!(share, ShareTest::Closing));
-        }
+    fn cancelling_picker_never_restores_region_mode() {
+        let (tx, mut rx) = oneshot::channel();
+        let mut share = Share::Selecting(tx);
+        share.stop();
+        assert_eq!(rx.try_recv(), Ok(Some(())));
+        assert!(matches!(share, Share::Closing));
+        let mut ended = Share::Ended;
+        ended.stop();
+        assert!(matches!(ended, Share::Ended));
     }
 }

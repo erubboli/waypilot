@@ -1,5 +1,5 @@
 mod share;
-use share::ShareTest;
+use share::Share;
 use std::cell::RefCell;
 use std::fs;
 use std::rc::Rc;
@@ -60,7 +60,7 @@ impl Refresh {
 
 struct UiState {
     session: Runtime,
-    share: ShareTest,
+    share: Share,
     share_btn: gtk4::Button,
     shield: SensitiveShield,
     context: DesktopContext,
@@ -119,6 +119,16 @@ impl UiState {
     }
 
     fn cycle_target_window(&mut self) {
+        if self.share.running() {
+            return;
+        }
+        if matches!(self.share, Share::Ended) {
+            self.share = Share::Region;
+            self.status_notice =
+                Some("Region mode: overlapping windows can appear in scans.".into());
+            self.sync_widgets();
+            return;
+        }
         let wins = &self.context.workspace_windows;
         if wins.is_empty() {
             self.pinned_window_address = None;
@@ -216,7 +226,7 @@ impl UiState {
             .find(|v| !v.is_allowed())
             .unwrap_or(waypilot_core::policy::ShieldVerdict::Allowed);
         if !verdict.is_allowed() {
-            self.share.stop();
+            self.stop_share();
         }
         self.session.apply_shield(verdict);
     }
@@ -224,7 +234,7 @@ impl UiState {
     /// Runs live grounded UI inspection on the target window (or loaded screenshot),
     /// placing reticles ONLY on controls that actually exist on screen.
     fn execute_grounded_query(&mut self, query: &str) {
-        if self.context_stale || self.share.running() {
+        if self.context_stale {
             return;
         }
         self.check_shield();
@@ -237,6 +247,17 @@ impl UiState {
         }
 
         self.status_notice = None;
+        if self.share.running() {
+            return self.scan_shared(query);
+        }
+        if matches!(self.share, Share::Ended)
+            && self.session.state().loaded_screenshot_path.is_none()
+        {
+            self.status_notice =
+                Some("Share a window or explicitly select region mode first.".into());
+            self.sync_widgets();
+            return;
+        }
         let target_win = self.selected_window();
         let target_mon = self.monitor_for_window(target_win.as_ref());
 
@@ -302,7 +323,7 @@ impl UiState {
     }
 
     fn trigger_emergency_stop(&mut self) {
-        self.share.stop();
+        self.stop_share();
         self.session.emergency_stop();
         self.status_notice = None;
         self.sync_widgets();
@@ -377,12 +398,15 @@ impl UiState {
             }
             None => "󰖯 No target window ▾".into(),
         };
-        self.target_btn.set_label(if self.context_stale {
-            "Updating desktop…"
-        } else {
-            &target_label
+        self.target_btn.set_label(match self.share {
+            Share::Ended => "Use region mode",
+            Share::Active(..) => "Portal window",
+            Share::Selecting(_) | Share::Closing => "Window sharing…",
+            Share::Region if self.context_stale => "Updating desktop…",
+            Share::Region => &target_label,
         });
-        self.target_btn.set_sensitive(!self.context_stale);
+        self.target_btn
+            .set_sensitive(!self.context_stale && !self.share.running());
 
         // 3. Progressive disclosure drawer: ONLY visible when there is active output!
         let mut show_drawer = false;
@@ -392,15 +416,15 @@ impl UiState {
                 self.guidance_summary.set_text("Guidance paused");
                 self.step_detail_label
                     .set_text(self.status_notice.as_deref().unwrap_or(
-                        "Press Resume or Ctrl+P to continue. Live targets are scanned again.",
+                        "Press Resume or Ctrl+P to continue. Region targets are scanned again.",
                     ));
                 self.step_nav_box.set_visible(false);
             }
             SessionPhase::Sharing => {
                 show_drawer = true;
                 self.guidance_summary
-                    .set_text("Window sharing test · no frames read");
-                self.step_detail_label.set_text("Only the portal-selected window is authorized. Stop sharing before using Scan UI.");
+                    .set_text("Sharing one window · local OCR");
+                self.step_detail_label.set_text(self.status_notice.as_deref().unwrap_or("Press Scan UI or enter a label. Results refer to the shared frame, not the focused app."));
                 self.step_nav_box.set_visible(false);
             }
             SessionPhase::ShieldPaused { reason } => {
@@ -557,7 +581,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
 
     let scan_btn = gtk4::Button::with_label("Scan UI");
     scan_btn.add_css_class("wp-ghost-btn");
-    scan_btn.set_tooltip_text(Some("Scan real visible controls in target window (Ctrl+D)"));
+    scan_btn.set_tooltip_text(Some(
+        "Scan the shared window or the selected screen region (Ctrl+D)",
+    ));
 
     let shot_btn = gtk4::Button::with_label("Shot");
     shot_btn.add_css_class("wp-ghost-btn");
@@ -607,10 +633,10 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     prompt_bar.append(&prompt_glyph);
     prompt_bar.append(&entry);
     prompt_bar.append(&locate_btn);
-    let share_btn = gtk4::Button::with_label("Test share");
+    let share_btn = gtk4::Button::with_label("Share window");
     share_btn.set_visible(!options.force_demo);
     share_btn.set_tooltip_text(Some(
-        "Test single-window portal authorization. No frames are read. Scan UI remains separate.",
+        "Share one window via PipeWire. Scan UI reads the latest frame locally.",
     ));
     prompt_bar.append(&share_btn);
 
@@ -705,7 +731,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
 
     let state = Rc::new(RefCell::new(UiState {
         session: Runtime::default(),
-        share: ShareTest::default(),
+        share: Share::default(),
         share_btn: share_btn.clone(),
         shield: SensitiveShield::default(),
         context_stale: !options.force_demo && initial_ctx.demo_mode,
@@ -739,7 +765,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     let shutdown = Rc::clone(&state);
     app.connect_shutdown(move |_| {
         let mut s = shutdown.borrow_mut();
-        s.share.stop();
+        s.stop_share();
         s.session.emergency_stop();
     });
     let st = Rc::clone(&state);
@@ -985,7 +1011,7 @@ fn request_refresh(state: &Rc<RefCell<UiState>>, invalidate: bool) {
             } else {
                 s.context_stale = true;
                 s.session.invalidate_desktop();
-                s.share.stop();
+                s.stop_share();
                 s.status_notice = Some("Desktop unavailable. Waiting for Hyprland…".into());
                 s.sync_widgets();
             }
@@ -1017,7 +1043,7 @@ fn open_screenshot_via_portal(parent: &gtk4::ApplicationWindow, state: Rc<RefCel
             && let Some(path) = file.path()
         {
             let mut st = state.borrow_mut();
-            if generation != st.session.state().generation() {
+            if st.share.running() || generation != st.session.state().generation() {
                 return;
             }
             st.screenshot_picture.set_file(Some(&file));

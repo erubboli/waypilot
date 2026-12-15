@@ -125,7 +125,21 @@ impl Runtime {
         }
     }
 
+    pub fn inspect_shared(
+        &mut self,
+        query: String,
+        sample: waypilot_perception::pipewire::WindowSample,
+    ) {
+        self.start(move |cancel| {
+            cancel.check()?;
+            let frame = sample.decode()?;
+            waypilot_grounding::inspect_shared_frame(frame, &query, cancel)
+        });
+    }
+
     pub fn sharing_ended(&mut self) {
+        self.clear_annotations();
+        clear_ephemeral_tile_cache();
         self.state.end_sharing();
     }
 

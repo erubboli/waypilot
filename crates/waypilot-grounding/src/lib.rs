@@ -24,6 +24,8 @@ pub enum GroundingError {
     Cancelled,
     #[error(transparent)]
     Capture(#[from] CaptureError),
+    #[error(transparent)]
+    Stream(#[from] waypilot_perception::pipewire::StreamError),
     #[error("Captured image header is invalid")]
     InvalidImageHeader,
     #[error("Local OCR (`tesseract`) failed: {0}")]
@@ -281,7 +283,7 @@ fn finalize_words_to_elements(
     mut words: Vec<RawTsvWord>,
     buffer_size: (u32, u32),
     window_bounds: LogicalRect,
-    monitor: &MonitorInfo,
+    monitor: Option<&MonitorInfo>,
     hud_exclusion: Option<LogicalRect>,
 ) -> Vec<GroundedElement> {
     // 1. Seam deduplication: sort higher seam_distance & higher confidence first, drop near-identical boxes.
@@ -348,13 +350,20 @@ fn finalize_words_to_elements(
     // 4. Map to monitor-local logical overlay space and exclude Waypilot's own HUD rect.
     let mut out = Vec::new();
     for item in merged {
-        let Some(overlay_bounds) = map_window_buffer_to_monitor_overlay(
-            (item.left, item.top, item.width, item.height),
-            buffer_size,
-            window_bounds,
-            monitor,
-        ) else {
-            continue;
+        let overlay_bounds = if let Some(monitor) = monitor {
+            let Some(bounds) = map_window_buffer_to_monitor_overlay(
+                (item.left, item.top, item.width, item.height),
+                buffer_size,
+                window_bounds,
+                monitor,
+            ) else {
+                continue;
+            };
+            bounds
+        } else {
+            // A portal node is not a compositor window address. Keep these
+            // coordinates in the shared frame, never on a guessed monitor.
+            LogicalRect::new(item.left, item.top, item.width, item.height)
         };
 
         if let Some(excl) = hud_exclusion {
@@ -392,7 +401,13 @@ pub fn parse_and_merge_tsv_elements(
         (f64::from(buffer_size.0), f64::from(buffer_size.1)),
         (false, false, false, false),
     );
-    finalize_words_to_elements(words, buffer_size, window_bounds, monitor, hud_exclusion)
+    finalize_words_to_elements(
+        words,
+        buffer_size,
+        window_bounds,
+        Some(monitor),
+        hud_exclusion,
+    )
 }
 
 struct TileJob {
@@ -583,8 +598,13 @@ pub fn inspect_session<B: CaptureBackend>(
     let gray = rgb_to_ocr_grayscale(frame.pixels());
     let (raw_words, cached_tiles, total_tiles) =
         run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
-    let elements =
-        finalize_words_to_elements(raw_words, (w, h), window.bounds, monitor, hud_exclusion);
+    let elements = finalize_words_to_elements(
+        raw_words,
+        (w, h),
+        window.bounds,
+        Some(monitor),
+        hud_exclusion,
+    );
 
     Ok(GroundingSnapshot {
         window_app_id: window.app_id.clone(),
@@ -595,6 +615,52 @@ pub fn inspect_session<B: CaptureBackend>(
         total_tiles,
         elements,
     })
+}
+
+/// Inspect only the portal pixels. Per-tile grayscale hashes reuse unchanged
+/// OCR results; no OCR runs between requests, even if the stream is animated.
+pub fn inspect_shared_frame(
+    frame: waypilot_perception::Frame,
+    query: &str,
+    cancel: &Cancellation,
+) -> Result<GuidancePlan, GroundingError> {
+    let started = Instant::now();
+    cancel.check()?;
+    let (w, h) = frame.size();
+    let gray = rgb_to_ocr_grayscale(frame.pixels());
+    drop(frame);
+    let (words, cached_tiles, total_tiles) =
+        run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
+    cancel.check()?;
+    let elements = finalize_words_to_elements(
+        words,
+        (w, h),
+        LogicalRect::new(0., 0., w.into(), h.into()),
+        None,
+        None,
+    );
+    let snapshot = GroundingSnapshot {
+        window_app_id: "shared window".into(),
+        window_title: String::new(),
+        buffer_size: (w, h),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cached_tiles,
+        total_tiles,
+        elements,
+    };
+    let mut plan = build_grounded_guidance(query, &snapshot);
+    for step in &mut plan.steps {
+        if let Some(target) = step.annotations.first() {
+            let (x, y) = target.target_bounds.center();
+            step.rationale = format!(
+                "Shared frame: {:.0}% from left, {:.0}% from top",
+                x * 100. / f64::from(w),
+                y * 100. / f64::from(h)
+            );
+        }
+        step.annotations.clear();
+    }
+    Ok(plan)
 }
 
 /// Runs local OCR grounding against an explicitly loaded local PNG screenshot file.
