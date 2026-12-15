@@ -889,6 +889,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "waypilot-core",
+ "waypilot-perception",
 ]
 
 [[package]]
@@ -898,6 +899,14 @@ dependencies = [
  "futures-channel",
  "serde",
  "serde_json",
+ "thiserror",
+ "waypilot-core",
+]
+
+[[package]]
+name = "waypilot-perception"
+version = "0.1.0"
+dependencies = [
  "thiserror",
  "waypilot-core",
 ]

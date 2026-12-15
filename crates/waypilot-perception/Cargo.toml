@@ -1,0 +1,9 @@
+[package]
+name = "waypilot-perception"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+waypilot-core = { path = "../waypilot-core" }

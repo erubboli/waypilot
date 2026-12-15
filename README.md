@@ -2,7 +2,7 @@
 
 Open-source, Linux-native, model-independent desktop copilot built Wayland-first for **Omarchy** and **Hyprland**.
 
-Waypilot observes **only** explicitly shared windows, renders **100% click-through** on-screen visual guidance (`wlr-layer-shell`), pauses automatically when sensitive surfaces (`1Password`, `polkit`, `hyprlock`, `sudo`) appear, and gives you an instant emergency stop.
+Waypilot currently inspects the selected window's screen region on request with `grim`. Overlapping surfaces may appear in that region. This is not isolated window sharing. Waypilot renders **100% click-through** on-screen visual guidance (`wlr-layer-shell`), pauses automatically when sensitive surfaces (`1Password`, `polkit`, `hyprlock`, `sudo`) appear, and gives you an instant emergency stop.
 
 See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 
@@ -11,7 +11,8 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 | Crate | Purpose |
 |---|---|
 | `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
-| `crates/waypilot-grounding` | In-memory region capture, cancellable tiled Tesseract OCR, ephemeral cache and control matching |
+| `crates/waypilot-perception` | Capture backend interface, on-demand `grim` regions, validated RGB frames and two-frame session buffer |
+| `crates/waypilot-grounding` | Cancellable tiled Tesseract OCR, ephemeral cache and control matching |
 | `crates/waypilot-runtime` | Headless scan orchestration, cancellation, shield transitions and result delivery for the HUD |
 | `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
 | `crates/waypilot-ui` | GTK4 + `gtk4-layer-shell` compact floating assistant bar + separate click-through annotation overlay canvas dynamically themed from Omarchy |

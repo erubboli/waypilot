@@ -4,6 +4,7 @@ pub mod demo;
 pub mod policy;
 pub mod session;
 pub mod theme;
+pub mod worker;
 
 #[cfg(test)]
 mod tests {

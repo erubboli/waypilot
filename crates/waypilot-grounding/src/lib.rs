@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::fs;
-mod worker;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
-pub use worker::Cancellation;
+pub use waypilot_core::worker::Cancellation;
+use waypilot_core::worker::WorkerError;
+use waypilot_perception::{CaptureBackend, CaptureError, CaptureSession, GrimRegion};
+pub use waypilot_perception::{capture_window_ppm_ephemeral, parse_ppm_p6};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,16 +22,23 @@ use waypilot_core::policy::UntrustedObservation;
 pub enum GroundingError {
     #[error("Inspection cancelled")]
     Cancelled,
-    #[error("Target window has invalid dimensions ({0}x{1})")]
-    InvalidWindowBounds(f64, f64),
-    #[error("Screen capture (`grim`) failed: {0}")]
-    CaptureFailed(String),
+    #[error(transparent)]
+    Capture(#[from] CaptureError),
     #[error("Captured image header is invalid")]
     InvalidImageHeader,
     #[error("Local OCR (`tesseract`) failed: {0}")]
     OcrFailed(String),
     #[error("I/O error reading image: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<WorkerError> for GroundingError {
+    fn from(error: WorkerError) -> Self {
+        match error {
+            WorkerError::Cancelled => Self::Cancelled,
+            WorkerError::Io(err) => Self::OcrFailed(err.to_string()),
+        }
+    }
 }
 
 /// A real UI text/control element detected on screen and mapped to monitor-local overlay coords.
@@ -121,48 +130,6 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Parses a binary `P6` PPM buffer into `(width, height, rgb_slice)`.
-pub fn parse_ppm_p6(bytes: &[u8]) -> Option<(u32, u32, &[u8])> {
-    if bytes.len() < 11 || &bytes[0..2] != b"P6" {
-        return None;
-    }
-    let mut idx = 2;
-    let mut tokens = [0u32; 3];
-    for slot in &mut tokens {
-        // Skip whitespace and `#` comment lines.
-        while idx < bytes.len() {
-            if bytes[idx] == b'#' {
-                while idx < bytes.len() && bytes[idx] != b'\n' {
-                    idx += 1;
-                }
-            } else if bytes[idx].is_ascii_whitespace() {
-                idx += 1;
-            } else {
-                break;
-            }
-        }
-        let start = idx;
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-        if start == idx {
-            return None;
-        }
-        *slot = std::str::from_utf8(&bytes[start..idx]).ok()?.parse().ok()?;
-    }
-    // Exactly one whitespace byte separates maxval (255) from raw RGB data.
-    if idx >= bytes.len() || !bytes[idx].is_ascii_whitespace() || tokens[2] != 255 {
-        return None;
-    }
-    idx += 1;
-    let (w, h) = (tokens[0], tokens[1]);
-    let expected_len = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
-    if w == 0 || h == 0 || bytes.len() < idx + expected_len {
-        return None;
-    }
-    Some((w, h, &bytes[idx..idx + expected_len]))
-}
-
 /// Converts raw RGB24 pixels into a contrast-normalized grayscale buffer optimized for
 /// Tesseract (`tessedit_do_invert=0`), automatically inverting dark-theme surfaces to dark-on-light.
 pub fn rgb_to_ocr_grayscale(rgb: &[u8]) -> Vec<u8> {
@@ -186,45 +153,6 @@ pub fn rgb_to_ocr_grayscale(rgb: &[u8]) -> Vec<u8> {
     gray
 }
 
-/// Captures only `window_bounds` into an ephemeral uncompressed `P6` PPM buffer via `grim -t ppm`
-/// (zero zlib PNG compression latency, zero disk writes).
-pub fn capture_window_ppm_ephemeral(window_bounds: LogicalRect) -> Result<Vec<u8>, GroundingError> {
-    capture_window(window_bounds, &Cancellation::default())
-}
-
-fn capture_window(
-    window_bounds: LogicalRect,
-    cancel: &Cancellation,
-) -> Result<Vec<u8>, GroundingError> {
-    let x = window_bounds.x.round() as i32;
-    let y = window_bounds.y.round() as i32;
-    let w = window_bounds.width.round() as i32;
-    let h = window_bounds.height.round() as i32;
-    if w <= 4 || h <= 4 {
-        return Err(GroundingError::InvalidWindowBounds(
-            window_bounds.width,
-            window_bounds.height,
-        ));
-    }
-
-    let geometry = format!("{x},{y} {w}x{h}");
-    let output = cancel.run(
-        Command::new("grim").args(["-t", "ppm", "-g", &geometry, "-"]),
-        None,
-        GroundingError::CaptureFailed,
-    )?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(GroundingError::CaptureFailed(if stderr.is_empty() {
-            format!("grim exited with {}", output.status)
-        } else {
-            stderr
-        }));
-    }
-    Ok(output.stdout)
-}
-
 /// Runs a single single-threaded (`OMP_THREAD_LIMIT=1`) Tesseract TSV pass on an in-memory image.
 fn run_single_tesseract_tsv(
     image_bytes: &[u8],
@@ -246,7 +174,6 @@ fn run_single_tesseract_tsv(
                 "tsv",
             ]),
         Some(image_bytes),
-        GroundingError::OcrFailed,
     )?;
 
     if !output.status.success() {
@@ -634,10 +561,26 @@ pub fn inspect_live_cancellable(
     hud_exclusion: Option<LogicalRect>,
     cancel: &Cancellation,
 ) -> Result<GroundingSnapshot, GroundingError> {
+    inspect_session(
+        &mut CaptureSession::new(GrimRegion),
+        window,
+        monitor,
+        hud_exclusion,
+        cancel,
+    )
+}
+
+pub fn inspect_session<B: CaptureBackend>(
+    session: &mut CaptureSession<B>,
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+    hud_exclusion: Option<LogicalRect>,
+    cancel: &Cancellation,
+) -> Result<GroundingSnapshot, GroundingError> {
     let started = Instant::now();
-    let ppm = capture_window(window.bounds, cancel)?;
-    let (w, h, rgb) = parse_ppm_p6(&ppm).ok_or(GroundingError::InvalidImageHeader)?;
-    let gray = rgb_to_ocr_grayscale(rgb);
+    let frame = session.sample(window.bounds, cancel)?;
+    let (w, h) = frame.size();
+    let gray = rgb_to_ocr_grayscale(frame.pixels());
     let (raw_words, cached_tiles, total_tiles) =
         run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
     let elements =
