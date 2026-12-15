@@ -1,0 +1,207 @@
+use super::*;
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    thread,
+    time::Instant,
+};
+
+fn server(responses: Vec<&'static str>) -> (Ollama, thread::JoinHandle<Vec<(String, Value)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let thread = thread::spawn(move || {
+        let mut requests = vec![];
+        for body in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut path = String::new();
+            reader.read_line(&mut path).unwrap();
+            let mut size = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") {
+                    size = n.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; size];
+            reader.read_exact(&mut bytes).unwrap();
+            requests.push((path, serde_json::from_slice(&bytes).unwrap_or(Value::Null)));
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    (Ollama { port }, thread)
+}
+
+const TAGS: &str = r#"{"models":[{"name":"vision:latest","size":2000000}]}"#;
+const SHOW: &str = r#"{"capabilities":["vision","completion"]}"#;
+
+#[test]
+fn refuses_cloud_or_text_only_before_sending_a_frame() {
+    for (show, expected) in [
+        (
+            r#"{"capabilities":["vision"],"remote_host":"https://example.org"}"#,
+            ProviderError::NotLocal,
+        ),
+        (
+            r#"{"capabilities":["completion"]}"#,
+            ProviderError::NoVision,
+        ),
+    ] {
+        let (api, server) = server(vec![TAGS, show]);
+        let err = api.check("vision").unwrap_err();
+        assert_eq!(err, expected);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].1.get("images").is_none());
+    }
+}
+
+#[test]
+fn structured_stream_uses_only_installed_vision_model() {
+    let (api, server) = server(vec![
+        TAGS,
+        SHOW,
+        concat!(
+            r#"{"message":{"content":"{\"summary\":\"Export\","},"done":false}"#,
+            "\n",
+            r#"{"message":{"content":"\"steps\":[{\"instruction\":\"Open File\",\"target_element_id\":1,\"confidence\":0.93}]}"},"done":true}"#
+        ),
+    ]);
+    let mut chunks = 0;
+    let input = Input {
+        question: "How do I export?",
+        png: b"test",
+        elements: &[],
+    };
+    let reply = run(
+        &Cancellation::default(),
+        api.infer("vision", input, &mut |_| chunks += 1),
+    )
+    .unwrap();
+    assert_eq!(chunks, 2);
+    assert_eq!(reply.steps[0].target_element_id, Some(1));
+    let requests = server.join().unwrap();
+    assert!(requests[2].0.starts_with("POST /api/chat "));
+    assert_eq!(requests[2].1["messages"][1]["images"][0], "dGVzdA==");
+    assert_eq!(requests[2].1["stream"], true);
+    assert_eq!(requests[2].1["format"]["type"], "object");
+}
+
+#[test]
+fn cancellation_interrupts_pending_inference() {
+    let token = Cancellation::default();
+    let stop = token.clone();
+    let t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(20));
+        stop.cancel();
+    });
+    let start = Instant::now();
+    assert_eq!(
+        run::<()>(&token, async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        }),
+        Err(ProviderError::Cancelled)
+    );
+    t.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+#[ignore = "requires GStreamer textoverlay, Liberation Sans and English Tesseract"]
+fn synthetic_window_to_grounded_guidance() {
+    let video = std::process::Command::new("gst-launch-1.0")
+        .args([
+            "-q",
+            "videotestsrc",
+            "pattern=white",
+            "num-buffers=1",
+            "!",
+            "video/x-raw,width=640,height=360",
+            "!",
+            "textoverlay",
+            "text=EXPORT",
+            "font-desc=Liberation Sans 24",
+            "auto-resize=false",
+            "color=0xff000000",
+            "halignment=center",
+            "valignment=center",
+            "!",
+            "videoconvert",
+            "!",
+            "video/x-raw,format=RGB",
+            "!",
+            "fdsink",
+            "fd=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(video.status.success());
+    let frame = waypilot_perception::Frame::rgb(640, 360, video.stdout).unwrap();
+    let token = Cancellation::default();
+    let marked = MarkedFrame::observe(&frame, &token).unwrap();
+    let (api, server) = server(vec![
+        TAGS,
+        SHOW,
+        r#"{"message":{"content":"{\"summary\":\"Export\",\"steps\":[{\"instruction\":\"Choose Export\",\"target_element_id\":1,\"confidence\":0.9},{\"instruction\":\"Check the dialog\",\"target_element_id\":999,\"confidence\":0.9}]}"},"done":true}"#,
+    ]);
+    let input = Input {
+        question: "How do I save a copy?",
+        png: marked.png(),
+        elements: marked.elements(),
+    };
+    let reply = run(&token, api.infer("vision", input, &mut |_| {})).unwrap();
+    let plan = reply.resolve(&marked, "vision");
+    assert!(plan.steps[0].rationale.starts_with("Shared frame:"));
+    assert!(plan.steps[1].rationale.starts_with("Verbal guidance only"));
+    assert!(plan.steps.iter().all(|s| s.annotations.is_empty()));
+    let requests = server.join().unwrap();
+    let message = &requests[2].1["messages"][1];
+    assert!(message["images"][0].as_str().unwrap().starts_with("iVBOR"));
+    let payload: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["untrusted_elements"][0]["label"], "EXPORT");
+    assert_eq!(payload["untrusted_elements"][0]["id"], 1);
+}
+
+#[test]
+fn rejects_truncated_stream_even_when_the_partial_json_looks_complete() {
+    let (api, server) = server(vec![
+        TAGS,
+        SHOW,
+        r#"{"message":{"content":"{\"summary\":\"x\",\"steps\":[{\"instruction\":\"y\",\"confidence\":0.8}]}"},"done":false}"#,
+    ]);
+    let input = Input {
+        question: "Help",
+        png: b"test",
+        elements: &[],
+    };
+    assert!(matches!(
+        run(
+            &Cancellation::default(),
+            api.infer("vision", input, &mut |_| {})
+        ),
+        Err(ProviderError::Invalid)
+    ));
+    server.join().unwrap();
+}
+
+#[test]
+fn invalid_and_action_bearing_answers_are_rejected() {
+    for content in [
+        r#"{"summary":"x","steps":[]}"#,
+        r#"{"summary":"x","steps":[{"instruction":"x","confidence":1.2}]}"#,
+        r#"{"summary":"x","steps":[{"instruction":"go","confidence":1.0,"action":"click"}]}"#,
+    ] {
+        assert!(Advice::parse(content).is_err());
+    }
+}

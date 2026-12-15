@@ -25,6 +25,7 @@ use crate::overlay::AnnotationOverlay;
 #[derive(Debug, Clone, Default)]
 pub struct GuiLaunchOptions {
     pub force_demo: bool,
+    pub ollama_model: Option<String>,
     pub auto_start_demo_overlay: bool,
 }
 
@@ -62,6 +63,9 @@ struct UiState {
     session: Runtime,
     share: Share,
     share_btn: gtk4::Button,
+    ollama_model: Option<String>,
+    locate_btn: gtk4::Button,
+    entry: gtk4::Entry,
     shield: SensitiveShield,
     context: DesktopContext,
     context_stale: bool,
@@ -368,7 +372,12 @@ impl UiState {
             }
             SessionPhase::Thinking => {
                 self.status_dot.add_css_class("wp-dot-idle");
-                self.phase_chip.set_text("SCANNING");
+                self.phase_chip
+                    .set_text(if self.session.pending_model().is_some() {
+                        "OLLAMA"
+                    } else {
+                        "SCANNING"
+                    });
             }
             SessionPhase::Sharing => {
                 self.status_dot.add_css_class("wp-dot-guiding");
@@ -422,9 +431,15 @@ impl UiState {
             }
             SessionPhase::Sharing => {
                 show_drawer = true;
-                self.guidance_summary
-                    .set_text("Sharing one window · local OCR");
-                self.step_detail_label.set_text(self.status_notice.as_deref().unwrap_or("Press Scan UI or enter a label. Results refer to the shared frame, not the focused app."));
+                if let Some(model) = &self.ollama_model {
+                    self.guidance_summary
+                        .set_text(&format!("Sharing one window · Local Ollama · {model}"));
+                    self.step_detail_label.set_text(self.status_notice.as_deref().unwrap_or("Ask sends the current shared frame and labels to local Ollama. Scan UI uses OCR only."));
+                } else {
+                    self.guidance_summary
+                        .set_text("Sharing one window · local OCR");
+                    self.step_detail_label.set_text(self.status_notice.as_deref().unwrap_or("Press Scan UI or enter a label. Results refer to the shared frame, not the focused app."));
+                }
                 self.step_nav_box.set_visible(false);
             }
             SessionPhase::ShieldPaused { reason } => {
@@ -444,10 +459,18 @@ impl UiState {
             }
             SessionPhase::Thinking => {
                 show_drawer = true;
-                self.guidance_summary
-                    .set_text("Scanning target window controls locally…");
-                self.step_detail_label
-                    .set_text("Looking for controls locally (press Esc anytime to cancel).");
+                if let Some(model) = self.session.pending_model() {
+                    self.guidance_summary
+                        .set_text(&format!("Local Ollama · {model}"));
+                    self.step_detail_label.set_text(
+                        "Analyzing the shared frame… Esc cancels the request and stops sharing.",
+                    );
+                } else {
+                    self.guidance_summary
+                        .set_text("Scanning target window controls locally…");
+                    self.step_detail_label
+                        .set_text("Looking for controls locally (press Esc anytime to cancel).");
+                }
                 self.step_nav_box.set_visible(false);
             }
             _ => {
@@ -733,6 +756,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         session: Runtime::default(),
         share: Share::default(),
         share_btn: share_btn.clone(),
+        ollama_model: options.ollama_model.clone(),
+        locate_btn: locate_btn.clone(),
+        entry: entry.clone(),
         shield: SensitiveShield::default(),
         context_stale: !options.force_demo && initial_ctx.demo_mode,
         context: initial_ctx,
@@ -794,14 +820,14 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         let entry_ref = entry.clone();
         locate_btn.connect_clicked(move |_| {
             let text = entry_ref.text();
-            st.borrow_mut().execute_grounded_query(&text);
+            st.borrow_mut().submit_prompt(&text);
         });
     }
     {
         let st = Rc::clone(&state);
         entry.connect_activate(move |e| {
             let text = e.text();
-            st.borrow_mut().execute_grounded_query(&text);
+            st.borrow_mut().submit_prompt(&text);
         });
     }
     {

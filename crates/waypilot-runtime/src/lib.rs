@@ -15,12 +15,29 @@ use waypilot_grounding::{
 #[cfg(test)]
 mod tests;
 
-type Completion = Result<GuidancePlan, GroundingError>;
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Grounding(#[from] GroundingError),
+    #[error(transparent)]
+    Inference(#[from] waypilot_providers::ProviderError),
+    #[error("Inspection worker exited")]
+    WorkerExited,
+}
+
+impl From<waypilot_core::worker::WorkerError> for RuntimeError {
+    fn from(err: waypilot_core::worker::WorkerError) -> Self {
+        Self::Grounding(err.into())
+    }
+}
+
+type Completion = Result<GuidancePlan, RuntimeError>;
 
 struct Pending {
     generation: u64,
     cancel: Cancellation,
     result: mpsc::Receiver<Completion>,
+    model: Option<String>,
 }
 
 impl Drop for Pending {
@@ -132,9 +149,39 @@ impl Runtime {
     ) {
         self.start(move |cancel| {
             cancel.check()?;
-            let frame = sample.decode()?;
-            waypilot_grounding::inspect_shared_frame(frame, &query, cancel)
+            let frame = sample.decode().map_err(GroundingError::from)?;
+            Ok(waypilot_grounding::inspect_shared_frame(
+                frame, &query, cancel,
+            )?)
         });
+    }
+
+    pub fn pending_model(&self) -> Option<&str> {
+        self.pending.as_ref()?.model.as_deref()
+    }
+
+    /// Only a portal-issued inspection ticket can enter the model path. Region
+    /// captures, local files and demo fixtures stay in the deterministic path.
+    pub fn ask_ollama(
+        &mut self,
+        model: String,
+        question: String,
+        sample: waypilot_perception::pipewire::WindowSample,
+    ) {
+        let name = model.clone();
+        self.start(move |cancel| {
+            cancel.check()?;
+            let frame = sample.decode().map_err(GroundingError::from)?;
+            let marked = waypilot_grounding::marks::MarkedFrame::observe(&frame, cancel)?;
+            drop(frame);
+            cancel.check()?;
+            Ok(waypilot_providers::guide(
+                &model, &question, &marked, cancel,
+            )?)
+        });
+        if let Some(pending) = self.pending.as_mut() {
+            pending.model = Some(name);
+        }
     }
 
     pub fn sharing_ended(&mut self) {
@@ -214,6 +261,7 @@ impl Runtime {
             generation,
             cancel: cancel.clone(),
             result,
+            model: None,
         });
         thread::spawn(move || {
             if cancel.check().is_ok() {
@@ -223,14 +271,12 @@ impl Runtime {
     }
 
     /// Nonblocking: only the current request's receiver can publish a result.
-    pub fn poll(&mut self) -> Option<Result<(), GroundingError>> {
+    pub fn poll(&mut self) -> Option<Result<(), RuntimeError>> {
         let pending = self.pending.as_ref()?;
         let result = match pending.result.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => {
-                Err(GroundingError::OcrFailed("Inspection worker exited".into()))
-            }
+            Err(TryRecvError::Disconnected) => Err(RuntimeError::WorkerExited),
         };
         let generation = pending.generation;
         self.pending = None;

@@ -1,0 +1,19 @@
+[package]
+name = "waypilot-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+waypilot-core = { path = "../waypilot-core" }
+waypilot-grounding = { path = "../waypilot-grounding" }
+
+[dev-dependencies]
+waypilot-perception = { path = "../waypilot-perception" }

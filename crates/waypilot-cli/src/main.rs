@@ -27,12 +27,30 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum ProviderCommand {
+    /// List installed local model names (including text-only models).
+    List,
+    /// Check that an installed model advertises vision support. No image is sent.
+    Test { model: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
+    /// Inspect the local Ollama server on 127.0.0.1:11434.
+    Providers {
+        #[command(subcommand)]
+        command: ProviderCommand,
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Launch the floating GTK4 layer-shell command HUD and click-through reticle overlay.
     Gui {
         /// Use synthetic offline desktop fixture instead of live Hyprland window capture.
         #[arg(long)]
         demo: bool,
+        /// Enable Ask Ollama with a local vision model during explicit window sharing.
+        #[arg(long, value_name = "MODEL", conflicts_with_all = ["demo", "show_demo_overlay"])]
+        ollama: Option<String>,
         /// Immediately scan the active window and display grounded reticles on startup.
         #[arg(long, alias = "scan")]
         show_demo_overlay: bool,
@@ -80,16 +98,51 @@ fn main() -> ExitCode {
         None => {
             let code = run_gui(GuiLaunchOptions {
                 force_demo: cli.demo,
-                auto_start_demo_overlay: false,
+                ..Default::default()
             });
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
         }
+        Some(Commands::Providers { command, json }) => {
+            let api = waypilot_providers::Ollama::default();
+            let result = match command {
+                ProviderCommand::List => api.list().map(|models| {
+                    if json {
+                        serde_json::json!({"models":models}).to_string()
+                    } else {
+                        models.join("\n")
+                    }
+                }),
+                ProviderCommand::Test { model } => api.check(&model).map(|info| {
+                    if json {
+                        serde_json::json!(info).to_string()
+                    } else {
+                        format!("{}: local vision model", info.name)
+                    }
+                }),
+            };
+            match result {
+                Ok(out) => {
+                    println!("{out}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    if json {
+                        println!("{}", serde_json::json!({"error":err.to_string()}));
+                    } else {
+                        eprintln!("{err}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(Commands::Gui {
             demo,
+            ollama,
             show_demo_overlay,
         }) => {
             let code = run_gui(GuiLaunchOptions {
                 force_demo: demo,
+                ollama_model: ollama,
                 auto_start_demo_overlay: show_demo_overlay,
             });
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))

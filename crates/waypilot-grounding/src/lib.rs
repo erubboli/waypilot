@@ -1,4 +1,5 @@
 pub mod accessibility;
+pub mod marks;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -23,6 +24,8 @@ use waypilot_core::policy::UntrustedObservation;
 pub enum GroundingError {
     #[error("Inspection blocked by the sensitive window shield")]
     Protected,
+    #[error("Could not prepare the shared image")]
+    Image,
     #[error("Inspection cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -724,11 +727,19 @@ pub fn inspect_shared_frame(
     query: &str,
     cancel: &Cancellation,
 ) -> Result<GuidancePlan, GroundingError> {
+    let snapshot = shared_snapshot(&frame, cancel)?;
+    drop(frame);
+    Ok(shared_guidance(query, &snapshot))
+}
+
+fn shared_snapshot(
+    frame: &waypilot_perception::Frame,
+    cancel: &Cancellation,
+) -> Result<GroundingSnapshot, GroundingError> {
     let started = Instant::now();
     cancel.check()?;
     let (w, h) = frame.size();
     let gray = rgb_to_ocr_grayscale(frame.pixels());
-    drop(frame);
     let (words, cached_tiles, total_tiles) =
         run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
     cancel.check()?;
@@ -739,7 +750,7 @@ pub fn inspect_shared_frame(
         None,
         None,
     );
-    let snapshot = GroundingSnapshot {
+    Ok(GroundingSnapshot {
         window_app_id: "shared window".into(),
         window_title: String::new(),
         buffer_size: (w, h),
@@ -748,8 +759,12 @@ pub fn inspect_shared_frame(
         total_tiles,
         elements,
         accessibility: None,
-    };
-    let mut plan = build_grounded_guidance(query, &snapshot);
+    })
+}
+
+fn shared_guidance(query: &str, snapshot: &GroundingSnapshot) -> GuidancePlan {
+    let (w, h) = snapshot.buffer_size;
+    let mut plan = build_grounded_guidance(query, snapshot);
     for step in &mut plan.steps {
         if let Some(target) = step.annotations.first() {
             let (x, y) = target.target_bounds.center();
@@ -761,7 +776,7 @@ pub fn inspect_shared_frame(
         }
         step.annotations.clear();
     }
-    Ok(plan)
+    plan
 }
 
 /// Runs local OCR grounding against an explicitly loaded local PNG screenshot file.

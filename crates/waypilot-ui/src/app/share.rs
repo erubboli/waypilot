@@ -78,6 +78,14 @@ impl UiState {
             Share::Active(..) => ("Sharing · Stop sharing", true),
             Share::Closing => ("Closing…", false),
         };
+        let ask = self.ollama_model.is_some() && matches!(self.share, Share::Active(..));
+        self.locate_btn
+            .set_label(if ask { "Ask Ollama ↵" } else { "Locate ↵" });
+        self.entry.set_placeholder_text(Some(if ask {
+            "Ask about the shared window…"
+        } else {
+            "Locate button, menu, or text on screen…"
+        }));
         self.share_btn.set_label(label);
         self.share_btn.set_sensitive(enabled);
         if matches!(self.share, Share::Active(..)) {
@@ -85,6 +93,24 @@ impl UiState {
         } else {
             self.share_btn.remove_css_class("wp-action-btn");
         }
+    }
+
+    pub(super) fn submit_prompt(&mut self, query: &str) {
+        if self.ollama_model.is_none() || !matches!(self.share, Share::Active(..)) {
+            return self.execute_grounded_query(query);
+        }
+        if self.context_stale || query.trim().is_empty() {
+            return;
+        }
+        self.check_shield();
+        if let (Some(model), Share::Active(_, stream)) = (&self.ollama_model, &self.share) {
+            self.status_notice = None;
+            match stream.snapshot() {
+                Ok(sample) => self.session.ask_ollama(model.clone(), query.into(), sample),
+                Err(err) => self.status_notice = Some(err.to_string()),
+            }
+        }
+        self.sync_widgets();
     }
 
     pub(super) fn scan_shared(&mut self, query: &str) {

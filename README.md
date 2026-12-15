@@ -13,6 +13,7 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 | `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
 | `crates/waypilot-perception` | XDG ScreenCast and PipeWire via GStreamer, on-demand `grim` regions and validated RGB frames |
 | `crates/waypilot-grounding` | Read-only AT-SPI2 control discovery, tiled Tesseract OCR, ephemeral cache and label matching |
+| `crates/waypilot-providers` | Local Ollama discovery, streaming vision requests and structured guidance validation |
 | `crates/waypilot-runtime` | Headless scan orchestration, cancellation, shield transitions and result delivery for the HUD |
 | `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
 | `crates/waypilot-ui` | GTK4 + `gtk4-layer-shell` compact floating assistant bar + separate click-through annotation overlay canvas dynamically themed from Omarchy |
@@ -52,6 +53,23 @@ While sharing, **Scan UI** or a typed query inspects the latest frame locally. U
 Closing a Hyprland window invalidates the last shared frame and any pending OCR. Since the portal doesn't identify the window by address, Waypilot waits up to one second for fresh video. If none arrives it closes the session. This can also stop a stalled or unusually slow stream when an unrelated window closes.
 
 Choose **Stop sharing** or press `Esc` to revoke the session. After cancellation, failure or revocation, share again or choose **Use region mode** explicitly. The CLI `inspect` command still uses `grim`.
+
+## Ask a local vision model
+
+The default HUD uses deterministic search. To opt in to Ollama, start a trusted local server (`OLLAMA_NO_CLOUD=1 ollama serve` in a separate terminal if it's not running). Waypilot does not start the server or download models. Use an installed vision model that supports structured output, for example `gemma3:4b`:
+
+```bash
+cargo build --locked -p waypilot-cli
+target/debug/waypilot providers list
+target/debug/waypilot providers test gemma3:4b
+target/debug/waypilot gui --ollama gemma3:4b
+```
+
+`providers test` checks model metadata, not inference. Choose **Share window**, select one non-sensitive application, then ask a question such as “How can I save a copy?” with **Ask Ollama** or Enter. **Scan UI** still uses OCR only. Outside active portal sharing the prompt is **Locate** and doesn't call Ollama. Demo and automatic startup scans cannot be combined with `--ollama`.
+
+Each question sends one marked PNG (up to 1568 pixels on its longest side), a table of up to 128 OCR labels and the question to `127.0.0.1:11434`. HTTP proxies, redirects and models identified as remote are disabled. Use a server you control: the client cannot verify what another process does with its inputs. No model output can operate the desktop. Press `Esc` to cancel and stop sharing.
+
+The HUD shows the validated steps once streaming is complete. Positions are relative to the shared snapshot, not the current desktop. Unknown IDs and confidence below 0.70 produce no position. A valid model box without an ID is labeled as an estimate. After changing menus or windows, ask again for a fresh observation.
 
 ## Inspect controls without a screenshot
 
