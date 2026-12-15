@@ -943,7 +943,10 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         let st = Rc::clone(&state);
         let mut events = waypilot_hyprland::events::subscribe();
         glib::spawn_future_local(async move {
-            while events.next().await.is_some() {
+            while let Some(change) = events.next().await {
+                if change == waypilot_hyprland::events::DesktopChange::VerifySource {
+                    st.borrow_mut().verify_shared_source();
+                }
                 request_refresh(&st, true);
             }
         });

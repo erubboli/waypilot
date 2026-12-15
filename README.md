@@ -49,6 +49,8 @@ On Arch install `gstreamer`, `gst-plugins-base`, `gst-plugin-pipewire`, `tessera
 
 While sharing, **Scan UI** or a typed query inspects the latest frame locally. Unchanged grayscale tiles reuse previous OCR. Results show positions relative to the shared frame, not desktop reticles: the portal does not establish a Hyprland window address. The shield checks compositor focus and the selected desktop target, so do not share a sensitive window or enter secrets in it.
 
+Closing a Hyprland window invalidates the last shared frame and any pending OCR. Since the portal doesn't identify the window by address, Waypilot waits up to one second for fresh video. If none arrives it closes the session. This can also stop a stalled or unusually slow stream when an unrelated window closes.
+
 Choose **Stop sharing** or press `Esc` to revoke the session. After cancellation, failure or revocation, share again or choose **Use region mode** explicitly. The CLI `inspect` command still uses `grim`.
 
 ## Keyboard shortcuts (in-app)

@@ -80,6 +80,19 @@ fn stream_end_cancels_pending_ocr_and_drops_displayed_results() {
     assert_eq!(runtime.state().phase, SessionPhase::Stopped);
 }
 
+#[test]
+fn rechecking_shared_window_cancels_ocr_without_reverting_to_region_mode() {
+    let mut runtime = Runtime::default();
+    runtime.sharing_started();
+    let token = pending(&mut runtime);
+    runtime.sharing_started();
+    assert!(token.check().is_err());
+    assert!(runtime.poll().is_none());
+    assert_eq!(runtime.state().phase, SessionPhase::Sharing);
+    runtime.sharing_ended();
+    assert_eq!(runtime.state().phase, SessionPhase::Idle);
+}
+
 fn pending(runtime: &mut Runtime) -> Cancellation {
     let (tx, rx) = mpsc::channel();
     runtime.start(move |cancel| {

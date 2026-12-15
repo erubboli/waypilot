@@ -50,6 +50,15 @@ impl Drop for Grant {
 }
 
 impl UiState {
+    pub(super) fn verify_shared_source(&mut self) {
+        if let Share::Active(_, stream) = &self.share {
+            stream.verify_source();
+            // Cancel any OCR already holding a frame, including queued results.
+            self.session.sharing_started();
+            self.status_notice = None;
+        }
+    }
+
     pub(super) fn stop_share(&mut self) {
         if self.share.running() {
             self.share.stop();

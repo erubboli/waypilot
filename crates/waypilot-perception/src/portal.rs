@@ -103,7 +103,8 @@ pub async fn with_window<F: Future<Output = Result<(), crate::pipewire::StreamEr
     };
     if !matches!(result, Ok(End::PortalClosed)) {
         let close = session.close().await;
-        if close.is_err() && result.is_ok() {
+        // A failed media stream does not mean the portal grant was revoked.
+        if close.is_err() && matches!(result, Ok(_) | Err(PortalError::Stream(_))) {
             return Err(PortalError::CloseFailed);
         }
     }

@@ -42,6 +42,16 @@ fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
 #[test]
 #[ignore = "needs PipeWire tools, GStreamer textoverlay, fonts and English Tesseract"]
 fn isolated_pipewire_ocr() {
+    exercise_window(false);
+}
+
+#[test]
+#[ignore = "needs PipeWire tools, GStreamer textoverlay, fonts and English Tesseract"]
+fn closed_source_revokes_the_last_frame() {
+    exercise_window(true);
+}
+
+fn exercise_window(close_source: bool) {
     let runtime = tempfile::tempdir().unwrap();
     let dir = runtime.path();
     let _daemon = Process(
@@ -52,7 +62,7 @@ fn isolated_pipewire_ocr() {
     );
     let socket = dir.join("pipewire-0");
     until(|| socket.exists().then_some(()));
-    let _source = Process(
+    let source = Process(
         private(dir, "gst-launch-1.0")
             .args([
                 "-q",
@@ -117,8 +127,24 @@ fn isolated_pipewire_ocr() {
             );
         }
     }
-    drop(stream);
-    until(|| finished.try_recv().unwrap()).unwrap();
+    if close_source {
+        let queued = stream.snapshot().unwrap();
+        drop(source);
+        // Simulate Hyprland's closewindow event, without relying on portal Closed or EOS.
+        stream.verify_source();
+        assert!(stream.snapshot().is_err());
+        assert!(until(|| finished.try_recv().unwrap()).is_err());
+        assert!(stream.snapshot().is_err());
+        assert!(queued.decode().is_err());
+    } else {
+        // Closing another window must not terminate a healthy source.
+        stream.verify_source();
+        assert!(stream.snapshot().is_err());
+        let fresh = until(|| stream.snapshot().ok()).decode().unwrap();
+        assert_eq!(fresh.size(), (640, 360));
+        drop(stream);
+        until(|| finished.try_recv().unwrap()).unwrap();
+    }
     until(|| {
         private(dir, "pw-link")
             .arg("-i")

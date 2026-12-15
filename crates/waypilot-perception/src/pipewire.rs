@@ -23,6 +23,8 @@ pub enum StreamError {
     Disconnected,
     #[error("No frame yet. Try again when the shared window is ready.")]
     Waiting,
+    #[error("The shared window closed or stopped sending frames. Sharing ended.")]
+    SourceLost,
     #[error("No readable frame arrived from the shared window.")]
     Timeout,
     #[error("The shared window returned an unsupported video buffer.")]
@@ -94,9 +96,9 @@ impl WindowSample {
             _ => return Err(StreamError::Disconnected),
         };
         let frame = Self::decode_sample(&sample)?;
-        if matches!(
+        if !matches!(
             *self.0.lock().map_err(|_| StreamError::Disconnected)?,
-            Slot::Revoked
+            Slot::Latest(_)
         ) {
             return Err(StreamError::Disconnected);
         }
@@ -140,6 +142,7 @@ impl WindowSample {
 
 enum Slot {
     Waiting,
+    Checking(Instant),
     Latest(gst::Sample),
     Revoked,
 }
@@ -186,9 +189,20 @@ impl WindowStream {
         (Self { slot }, finished)
     }
 
+    /// Hyprland does not identify which portal node a closed window owned.
+    /// Discard stale pixels immediately, but let a surviving stream prove it
+    /// is still producing frames. Ordinary idle periods do not arm this check.
+    pub fn verify_source(&self) {
+        if let Ok(mut state) = self.slot.lock()
+            && !matches!(*state, Slot::Revoked)
+        {
+            *state = Slot::Checking(Instant::now());
+        }
+    }
+
     pub fn snapshot(&self) -> Result<WindowSample, StreamError> {
         match &*self.slot.lock().map_err(|_| StreamError::Disconnected)? {
-            Slot::Waiting => Err(StreamError::Waiting),
+            Slot::Waiting | Slot::Checking(_) => Err(StreamError::Waiting),
             Slot::Latest(_) => Ok(WindowSample(self.slot.clone())),
             Slot::Revoked => Err(StreamError::Disconnected),
         }
@@ -257,13 +271,20 @@ fn pump(sink: &AppSink, bus: &gst::Bus, slot: &Shared) -> Result<(), StreamError
         }
         let sample = sink.try_pull_sample(gst::ClockTime::from_mseconds(15));
         let mut state = slot.lock().map_err(|_| Disconnected)?;
-        if matches!(*state, Slot::Revoked) {
-            return Ok(());
+        match *state {
+            Slot::Revoked => return Ok(()),
+            // Drain any in-flight buffer that predates the compositor event.
+            Slot::Checking(at) if at.elapsed() < Duration::from_millis(100) => continue,
+            Slot::Checking(at) if at.elapsed() >= Duration::from_secs(1) => {
+                return Err(StreamError::SourceLost);
+            }
+            Slot::Waiting if start.elapsed() > Duration::from_secs(10) => {
+                return Err(StreamError::Timeout);
+            }
+            _ => {}
         }
         if let Some(sample) = sample {
             *state = Slot::Latest(sample);
-        } else if matches!(*state, Slot::Waiting) && start.elapsed() > Duration::from_secs(10) {
-            return Err(StreamError::Timeout);
         }
     }
 }
