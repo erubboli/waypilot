@@ -40,6 +40,12 @@ cargo run -p waypilot-cli -- gui
 cargo run -p waypilot-cli -- gui --demo
 ```
 
+## Window-sharing diagnostic
+
+In the live HUD, choose **Test share** to open the desktop portal picker. Select one non-sensitive test window. Waypilot requests a hidden cursor and no persistent permission. It rejects monitor selections and unconfirmed source types. The **Sharing** badge means the portal granted a PipeWire remote; this test does not read frames. Use **Stop sharing** or `Esc` to close it. Cancelling does not start a region scan.
+
+**Scan UI** still uses a separate on-demand `grim` region capture, not the portal-selected window. Scanning is disabled during the sharing test.
+
 ## Keyboard shortcuts (in-app)
 
 | Key | Action |

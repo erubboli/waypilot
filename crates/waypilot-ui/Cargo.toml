@@ -6,6 +6,8 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+futures-channel = "0.3"
+waypilot-perception = { path = "../waypilot-perception" }
 futures-util = "0.3"
 gtk4.workspace = true
 serde.workspace = true

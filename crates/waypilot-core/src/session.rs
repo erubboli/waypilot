@@ -124,6 +124,13 @@ impl SessionCoordinator {
         self.transition(SessionPhase::Sharing, None);
     }
 
+    pub fn end_sharing(&mut self) {
+        if self.phase == SessionPhase::Sharing {
+            self.generation_counter += 1;
+            self.transition(SessionPhase::Idle, Some(PolicyDecision::Revoked));
+        }
+    }
+
     pub fn begin_thinking(&mut self) -> u64 {
         self.generation_counter += 1;
         self.transition(SessionPhase::Thinking, None);
