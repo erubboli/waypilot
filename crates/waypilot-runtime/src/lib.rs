@@ -33,9 +33,60 @@ impl Drop for Pending {
 pub struct Runtime {
     state: SessionCoordinator,
     pending: Option<Pending>,
+    live_target: Option<LiveTarget>,
+}
+
+struct LiveTarget {
+    address: String,
+    pid: Option<i32>,
+    app_id: String,
+    query: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resume {
+    Restored,
+    Rescan(String),
+    Unavailable,
 }
 
 impl Runtime {
+    pub fn pause(&mut self) -> bool {
+        self.state.pause()
+    }
+
+    /// A desktop change must never restore stale live coordinates. In-flight
+    /// scans are cancelled; completed walkthroughs wait for manual rescan.
+    pub fn invalidate_desktop(&mut self) {
+        if self.live_target.is_some() {
+            if self.pending.is_some() {
+                self.clear_annotations();
+            } else {
+                self.pause();
+            }
+        }
+    }
+
+    /// Live plans need fresh bounds, output pinning and HUD exclusion on resume.
+    pub fn resume(&mut self, selected: Option<&WindowInfo>) -> Resume {
+        if self.state.phase != SessionPhase::Paused {
+            return Resume::Unavailable;
+        }
+        match (&self.live_target, selected) {
+            (Some(target), Some(window))
+                if window.address == target.address
+                    && window.pid == target.pid
+                    && window.app_id == target.app_id =>
+            {
+                let query = target.query.clone();
+                self.clear_annotations();
+                Resume::Rescan(query)
+            }
+            (None, _) if self.state.resume() => Resume::Restored,
+            _ => Resume::Unavailable,
+        }
+    }
+
     pub fn state(&self) -> &SessionCoordinator {
         &self.state
     }
@@ -54,12 +105,14 @@ impl Runtime {
 
     pub fn clear_annotations(&mut self) {
         self.pending = None;
+        self.live_target = None;
         self.state.clear_annotations();
     }
 
     pub fn apply_shield(&mut self, verdict: ShieldVerdict) {
         if !verdict.is_allowed() && !matches!(self.state.phase, SessionPhase::ShieldPaused { .. }) {
             self.pending = None;
+            self.live_target = None;
             clear_ephemeral_tile_cache();
         }
         self.state.apply_shield(verdict);
@@ -67,6 +120,7 @@ impl Runtime {
 
     pub fn emergency_stop(&mut self) {
         self.pending = None;
+        self.live_target = None;
         self.state.emergency_stop();
         clear_ephemeral_tile_cache();
     }
@@ -106,6 +160,12 @@ impl Runtime {
         monitor: MonitorInfo,
         exclusion: Option<LogicalRect>,
     ) {
+        let target = LiveTarget {
+            address: window.address.clone(),
+            pid: window.pid,
+            app_id: window.app_id.clone(),
+            query: query.clone(),
+        };
         self.start(move |cancel| {
             // Let the compositor remove old reticles before acquiring pixels.
             thread::sleep(Duration::from_millis(35));
@@ -114,6 +174,9 @@ impl Runtime {
             cancel.check()?;
             Ok(build_grounded_guidance(&query, &snapshot))
         });
+        if self.pending.is_some() {
+            self.live_target = Some(target);
+        }
     }
 
     fn start(&mut self, job: impl FnOnce(&Cancellation) -> Completion + Send + 'static) {
@@ -155,7 +218,7 @@ impl Runtime {
                 Ok(())
             }
             Err(err) => {
-                self.state.phase = SessionPhase::Idle;
+                self.clear_annotations();
                 Err(err)
             }
         })

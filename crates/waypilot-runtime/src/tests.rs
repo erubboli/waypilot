@@ -1,6 +1,69 @@
 use super::*;
 use waypilot_core::demo::synthetic_guidance_plan;
 
+fn live_fixture() -> (LiveTarget, WindowInfo) {
+    let win = waypilot_core::demo::synthetic_desktop_context()
+        .active_window
+        .unwrap();
+    (
+        LiveTarget {
+            address: win.address.clone(),
+            pid: win.pid,
+            app_id: win.app_id.clone(),
+            query: "Export".into(),
+        },
+        win,
+    )
+}
+
+#[test]
+fn desktop_change_cancels_live_worker() {
+    let mut runtime = Runtime::default();
+    let token = pending(&mut runtime);
+    runtime.live_target = Some(live_fixture().0);
+    runtime.invalidate_desktop();
+    assert!(token.check().is_err());
+    assert_eq!(runtime.state().phase, SessionPhase::Idle);
+    assert!(runtime.poll().is_none());
+}
+
+#[test]
+fn live_resume_requires_original_target_and_new_scan() {
+    let mut runtime = Runtime::default();
+    let (target, window) = live_fixture();
+    runtime.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    runtime.live_target = Some(target);
+    runtime.invalidate_desktop();
+    runtime.invalidate_desktop();
+    assert_eq!(runtime.state().phase, SessionPhase::Paused);
+    assert!(runtime.state().current_annotations().is_empty());
+    let mut other = window.clone();
+    other.pid = None;
+    assert_eq!(runtime.resume(Some(&other)), Resume::Unavailable);
+    assert_eq!(runtime.resume(None), Resume::Unavailable);
+    assert_eq!(
+        runtime.resume(Some(&window)),
+        Resume::Rescan("Export".into())
+    );
+    assert!(runtime.state().active_plan.is_none());
+    assert_eq!(runtime.resume(Some(&window)), Resume::Unavailable);
+}
+
+#[test]
+fn shield_removes_paused_live_target() {
+    let mut runtime = Runtime::default();
+    let (target, window) = live_fixture();
+    runtime.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    runtime.live_target = Some(target);
+    assert!(runtime.pause());
+    runtime.apply_shield(ShieldVerdict::Paused {
+        reason: "fixture".into(),
+    });
+    runtime.apply_shield(ShieldVerdict::Allowed);
+    assert!(runtime.live_target.is_none());
+    assert_eq!(runtime.resume(Some(&window)), Resume::Unavailable);
+}
+
 fn pending(runtime: &mut Runtime) -> Cancellation {
     let (tx, rx) = mpsc::channel();
     runtime.start(move |cancel| {

@@ -44,10 +44,13 @@ cargo run -p waypilot-cli -- gui --demo
 | Key | Action |
 |---|---|
 | `Escape` | Emergency Stop: clear annotations, cancel active request, halt session |
+| `Ctrl+P` | Pause or resume guidance. Live guidance requires the original window and a fresh scan. |
 | `Ctrl+D` | Toggle synthetic Demo guidance overlay annotations |
 | `Ctrl+O` | Load local screenshot for offline inspection |
 | `?` / `F1` | Toggle keyboard shortcut reference |
 | `Ctrl+Q` | Quit Waypilot |
+
+Hyprland desktop events cancel pending live scans and pause active live guidance. A periodic check covers geometry changes that don't emit events. Returning to a workspace doesn't automatically restart capture. The session keeps the last 200 transitions in memory, with monotonic timestamps, phase labels, generation numbers and policy decisions only.
 
 ## License
 

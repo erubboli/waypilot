@@ -895,6 +895,7 @@ dependencies = [
 name = "waypilot-hyprland"
 version = "0.1.0"
 dependencies = [
+ "futures-channel",
  "serde",
  "serde_json",
  "thiserror",
@@ -913,6 +914,7 @@ dependencies = [
 name = "waypilot-ui"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "gtk4",
  "pkg-config",
  "serde",
