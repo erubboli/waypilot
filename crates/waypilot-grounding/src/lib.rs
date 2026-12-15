@@ -24,6 +24,8 @@ pub enum GroundingError {
     Cancelled,
     #[error(transparent)]
     Capture(#[from] CaptureError),
+    #[error(transparent)]
+    Stream(#[from] waypilot_perception::pipewire::StreamError),
     #[error("Captured image header is invalid")]
     InvalidImageHeader,
     #[error("Local OCR (`tesseract`) failed: {0}")]
@@ -281,7 +283,7 @@ fn finalize_words_to_elements(
     mut words: Vec<RawTsvWord>,
     buffer_size: (u32, u32),
     window_bounds: LogicalRect,
-    monitor: &MonitorInfo,
+    monitor: Option<&MonitorInfo>,
     hud_exclusion: Option<LogicalRect>,
 ) -> Vec<GroundedElement> {
     // 1. Seam deduplication: sort higher seam_distance & higher confidence first, drop near-identical boxes.
@@ -309,12 +311,22 @@ fn finalize_words_to_elements(
         }
     }
 
-    // 2. Sort into reading lines (band height ~12px) left-to-right for phrase merging.
-    deduped.sort_by(|a, b| {
-        let band_a = ((a.top + a.height * 0.5) / 12.0).round() as i32;
-        let band_b = ((b.top + b.height * 0.5) / 12.0).round() as i32;
-        band_a.cmp(&band_b).then_with(|| a.left.total_cmp(&b.left))
-    });
+    // 2. Anchor each row to its first vertical center. Fixed pixel bands can
+    // put a word with descenders after the rest of its own line.
+    let center = |w: &RawTsvWord| w.top + w.height * 0.5;
+    deduped.sort_by(|a, b| center(a).total_cmp(&center(b)));
+    let mut remaining = deduped.as_mut_slice();
+    while let Some(anchor) = remaining.first() {
+        let len = 1 + remaining[1..]
+            .iter()
+            .take_while(|word| {
+                center(word) - center(anchor) <= word.height.min(anchor.height) * 0.45
+            })
+            .count();
+        let (row, rest) = remaining.split_at_mut(len);
+        row.sort_by(|a, b| a.left.total_cmp(&b.left));
+        remaining = rest;
+    }
 
     // 3. Merge tightly adjacent words on the same horizontal baseline (`Export` + `As`),
     // while keeping spaced menu items (`Antigravity   Workspace   View`) distinct.
@@ -348,13 +360,20 @@ fn finalize_words_to_elements(
     // 4. Map to monitor-local logical overlay space and exclude Waypilot's own HUD rect.
     let mut out = Vec::new();
     for item in merged {
-        let Some(overlay_bounds) = map_window_buffer_to_monitor_overlay(
-            (item.left, item.top, item.width, item.height),
-            buffer_size,
-            window_bounds,
-            monitor,
-        ) else {
-            continue;
+        let overlay_bounds = if let Some(monitor) = monitor {
+            let Some(bounds) = map_window_buffer_to_monitor_overlay(
+                (item.left, item.top, item.width, item.height),
+                buffer_size,
+                window_bounds,
+                monitor,
+            ) else {
+                continue;
+            };
+            bounds
+        } else {
+            // A portal node is not a compositor window address. Keep these
+            // coordinates in the shared frame, never on a guessed monitor.
+            LogicalRect::new(item.left, item.top, item.width, item.height)
         };
 
         if let Some(excl) = hud_exclusion {
@@ -392,7 +411,13 @@ pub fn parse_and_merge_tsv_elements(
         (f64::from(buffer_size.0), f64::from(buffer_size.1)),
         (false, false, false, false),
     );
-    finalize_words_to_elements(words, buffer_size, window_bounds, monitor, hud_exclusion)
+    finalize_words_to_elements(
+        words,
+        buffer_size,
+        window_bounds,
+        Some(monitor),
+        hud_exclusion,
+    )
 }
 
 struct TileJob {
@@ -583,8 +608,13 @@ pub fn inspect_session<B: CaptureBackend>(
     let gray = rgb_to_ocr_grayscale(frame.pixels());
     let (raw_words, cached_tiles, total_tiles) =
         run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
-    let elements =
-        finalize_words_to_elements(raw_words, (w, h), window.bounds, monitor, hud_exclusion);
+    let elements = finalize_words_to_elements(
+        raw_words,
+        (w, h),
+        window.bounds,
+        Some(monitor),
+        hud_exclusion,
+    );
 
     Ok(GroundingSnapshot {
         window_app_id: window.app_id.clone(),
@@ -595,6 +625,52 @@ pub fn inspect_session<B: CaptureBackend>(
         total_tiles,
         elements,
     })
+}
+
+/// Inspect only the portal pixels. Per-tile grayscale hashes reuse unchanged
+/// OCR results; no OCR runs between requests, even if the stream is animated.
+pub fn inspect_shared_frame(
+    frame: waypilot_perception::Frame,
+    query: &str,
+    cancel: &Cancellation,
+) -> Result<GuidancePlan, GroundingError> {
+    let started = Instant::now();
+    cancel.check()?;
+    let (w, h) = frame.size();
+    let gray = rgb_to_ocr_grayscale(frame.pixels());
+    drop(frame);
+    let (words, cached_tiles, total_tiles) =
+        run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
+    cancel.check()?;
+    let elements = finalize_words_to_elements(
+        words,
+        (w, h),
+        LogicalRect::new(0., 0., w.into(), h.into()),
+        None,
+        None,
+    );
+    let snapshot = GroundingSnapshot {
+        window_app_id: "shared window".into(),
+        window_title: String::new(),
+        buffer_size: (w, h),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        cached_tiles,
+        total_tiles,
+        elements,
+    };
+    let mut plan = build_grounded_guidance(query, &snapshot);
+    for step in &mut plan.steps {
+        if let Some(target) = step.annotations.first() {
+            let (x, y) = target.target_bounds.center();
+            step.rationale = format!(
+                "Shared frame: {:.0}% from left, {:.0}% from top",
+                x * 100. / f64::from(w),
+                y * 100. / f64::from(h)
+            );
+        }
+        step.annotations.clear();
+    }
+    Ok(plan)
 }
 
 /// Runs local OCR grounding against an explicitly loaded local PNG screenshot file.
@@ -634,6 +710,8 @@ pub fn inspect_png_cancellable(
     })
 }
 
+mod matching;
+
 const STOP_WORDS: &[&str] = &[
     "how", "do", "i", "where", "is", "the", "a", "an", "to", "in", "on", "for", "of", "find",
     "locate", "show", "me", "click", "press", "point", "at", "can", "you", "please", "this",
@@ -642,7 +720,7 @@ const STOP_WORDS: &[&str] = &[
 
 const GENERIC_UI_NOUNS: &[&str] = &["menu", "button", "tab", "icon", "bar", "option", "field"];
 
-fn extract_query_terms(query: &str) -> (Vec<String>, Vec<String>) {
+fn extract_query_terms(query: &str) -> Vec<String> {
     let raw_tokens: Vec<String> = query
         .to_ascii_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_')
@@ -663,16 +741,13 @@ fn extract_query_terms(query: &str) -> (Vec<String>, Vec<String>) {
         .collect();
 
     if primary.is_empty() {
-        (non_stop, Vec::new())
+        non_stop
     } else {
-        (primary, non_stop)
+        primary
     }
 }
 
-fn score_element_against_terms(label: &str, primary_terms: &[String]) -> u32 {
-    if primary_terms.is_empty() {
-        return 0;
-    }
+fn score_element_against_terms(label: &str, primary_terms: &[String]) -> (usize, u32) {
     let lower = label.to_ascii_lowercase();
     let label_words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric() && c != '.' && c != '-' && c != '_')
@@ -680,6 +755,7 @@ fn score_element_against_terms(label: &str, primary_terms: &[String]) -> u32 {
         .collect();
 
     let mut score = 0u32;
+    let mut coverage = 0;
     for term in primary_terms {
         if lower == *term {
             score += 120;
@@ -689,9 +765,12 @@ fn score_element_against_terms(label: &str, primary_terms: &[String]) -> u32 {
             score += 65;
         } else if term.len() >= 3 && lower.contains(term.as_str()) {
             score += 45;
+        } else {
+            continue;
         }
+        coverage += 1;
     }
-    score
+    (coverage, score)
 }
 
 /// Builds an honest, grounded visual guidance plan from **actual detected screen elements**.
@@ -785,22 +864,18 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
     }
 
     // Case 2: Targeted user query.
-    let (primary_terms, _) = extract_query_terms(trimmed_q);
-    let mut scored: Vec<(u32, &GroundedElement)> = snapshot
-        .elements
-        .iter()
-        .filter_map(|el| {
-            let s = score_element_against_terms(el.text.as_untrusted(), &primary_terms);
-            (s > 0).then_some((s, el))
-        })
-        .collect();
-
-    scored.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.confidence.total_cmp(&a.1.confidence))
-    });
-
-    if scored.is_empty() {
+    let results = matching::search(trimmed_q, &snapshot.elements);
+    if results.hits.is_empty() && results.exact {
+        return GuidancePlan {
+            summary: format!(
+                "No exact match for {trimmed_q} in `{}` ({cache_tag}).",
+                snapshot.window_app_id
+            ),
+            provider_label: "local/tesseract-tiled-ocr".into(),
+            steps: Vec::new(),
+        };
+    }
+    if results.hits.is_empty() {
         let preview_labels: Vec<&str> = snapshot
             .elements
             .iter()
@@ -825,17 +900,28 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
         };
     }
 
-    let top_matches: Vec<(u32, &GroundedElement)> = scored.into_iter().take(5).collect();
-    let count = top_matches.len();
-    let steps = top_matches
-        .into_iter()
+    let count = results.hits.len();
+    let kind = if results.exact { "exact" } else { "possible" };
+    let limit = if count > 5 { "; showing first 5" } else { "" };
+    let steps = results
+        .hits
+        .iter()
+        .take(5)
         .enumerate()
-        .map(|(idx, (_score, el))| {
+        .map(|(idx, el)| {
             let step_num = u32::try_from(idx + 1).unwrap_or(1);
             let label_txt = el.text.as_untrusted();
             GuidanceStep {
                 index: step_num,
-                instruction: format!("Matched \"{label_txt}\" in `{}`", snapshot.window_app_id),
+                instruction: format!(
+                    "{} \"{label_txt}\" in `{}`",
+                    if results.exact {
+                        "Matched"
+                    } else {
+                        "Possible match:"
+                    },
+                    snapshot.window_app_id
+                ),
                 rationale: format!(
                     "Located at ({:.0}, {:.0}) [{:.0}×{:.0} px] · {:.0}% confidence",
                     el.overlay_bounds.x,
@@ -845,7 +931,7 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
                     el.confidence * 100.0
                 ),
                 annotations: vec![Annotation {
-                    id: format!("match-{}", el.id),
+                    id: format!("match-{}-{step_num}", el.id),
                     label: label_txt.clone(),
                     target_bounds: el.overlay_bounds,
                     confidence: el.confidence,
@@ -857,7 +943,7 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
 
     GuidancePlan {
         summary: format!(
-            "Located {count} match{} for \"{trimmed_q}\" in `{}` ({cache_tag})",
+            "Located {count} {kind} match{} for {trimmed_q} in `{}` ({cache_tag}{limit})",
             if count == 1 { "" } else { "es" },
             snapshot.window_app_id,
         ),
@@ -949,6 +1035,24 @@ mod tests {
         fake_png.extend_from_slice(&1440u32.to_be_bytes());
         assert_eq!(parse_png_dimensions(&fake_png), Some((2560, 1440)));
         assert_eq!(parse_png_dimensions(b"not-a-png"), None);
+    }
+
+    #[test]
+    fn descenders_do_not_reorder_words_across_a_vertical_band_boundary() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t181\t160\t118\t32\t92\twaypilot\n\
+5\t1\t1\t1\t1\t2\t307\t160\t38\t25\t91\tfor\n\
+5\t1\t1\t1\t1\t3\t354\t160\t45\t25\t93\tthe\n\
+5\t1\t1\t1\t1\t4\t407\t160\t48\t25\t92\twin";
+        let labels = parse_and_merge_tsv_elements(
+            tsv,
+            (640, 360),
+            LogicalRect::new(0., 0., 640., 360.),
+            &test_monitor(),
+            None,
+        );
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].text.as_untrusted(), "waypilot for the win");
     }
 
     #[test]

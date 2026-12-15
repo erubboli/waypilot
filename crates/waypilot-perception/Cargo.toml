@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+futures-channel = "0.3"
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-video = "0.23"
 ashpd = { version = "0.11.1", default-features = false, features = ["async-std"] }
 futures-util = "0.3"
 thiserror.workspace = true

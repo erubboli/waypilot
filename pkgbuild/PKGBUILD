@@ -12,12 +12,16 @@ depends=(
   'libportal-gtk4'
   'xdg-desktop-portal'
   'pipewire'
+  'gstreamer'
+  'gst-plugins-base'
+  'gst-plugin-pipewire'
   'at-spi2-core'
 )
 optdepends=(
   'xdg-desktop-portal-hyprland: ScreenCast and GlobalShortcuts on Hyprland'
   'grim: Ephemeral in-memory Wayland window region capture'
   'tesseract: Local OCR visual grounding'
+  'tesseract-data-eng: English data for local OCR'
   'ollama: Offline local vision and text inference'
 )
 makedepends=('cargo' 'pkgconf')

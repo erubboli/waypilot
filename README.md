@@ -2,7 +2,7 @@
 
 Open-source, Linux-native, model-independent desktop copilot built Wayland-first for **Omarchy** and **Hyprland**.
 
-Waypilot currently inspects the selected window's screen region on request with `grim`. Overlapping surfaces may appear in that region. This is not isolated window sharing. Waypilot renders **100% click-through** on-screen visual guidance (`wlr-layer-shell`), pauses automatically when sensitive surfaces (`1Password`, `polkit`, `hyprlock`, `sudo`) appear, and gives you an instant emergency stop.
+Waypilot inspects an explicitly shared PipeWire window or, in region mode, the selected window's screen rectangle with `grim`. Region scans can include overlapping surfaces. Shared-window results appear in the HUD; region guidance uses a click-through `wlr-layer-shell` overlay.
 
 See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 
@@ -11,7 +11,7 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 | Crate | Purpose |
 |---|---|
 | `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
-| `crates/waypilot-perception` | Capture backend interface, on-demand `grim` regions, validated RGB frames and two-frame session buffer |
+| `crates/waypilot-perception` | XDG ScreenCast and PipeWire via GStreamer, on-demand `grim` regions and validated RGB frames |
 | `crates/waypilot-grounding` | Cancellable tiled Tesseract OCR, ephemeral cache and control matching |
 | `crates/waypilot-runtime` | Headless scan orchestration, cancellation, shield transitions and result delivery for the HUD |
 | `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
@@ -23,6 +23,9 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 ```bash
 # Run unit & integration tests
 cargo test --workspace
+
+# Exercise a private PipeWire server with synthetic text, without desktop capture
+cargo test -p waypilot-grounding --test pipewire -- --ignored
 
 # Time cold and warm OCR tiles on a blank synthetic 4K frame (requires Tesseract)
 cargo test --release -p waypilot-grounding synthetic_4k_tile_timings -- --ignored --nocapture
@@ -40,11 +43,19 @@ cargo run -p waypilot-cli -- gui
 cargo run -p waypilot-cli -- gui --demo
 ```
 
-## Window-sharing diagnostic
+## Share a window
 
-In the live HUD, choose **Test share** to open the desktop portal picker. Select one non-sensitive test window. Waypilot requests a hidden cursor and no persistent permission. It rejects monitor selections and unconfirmed source types. The **Sharing** badge means the portal granted a PipeWire remote; this test does not read frames. Use **Stop sharing** or `Esc` to close it. Cancelling does not start a region scan.
+On Arch install `gstreamer`, `gst-plugins-base`, `gst-plugin-pipewire`, `tesseract` and `tesseract-data-eng`. Choose **Share window** and select one non-sensitive application in the desktop picker. Waypilot requests a hidden cursor and no persistent permission. It rejects monitors and unconfirmed source types.
 
-**Scan UI** still uses a separate on-demand `grim` region capture, not the portal-selected window. Scanning is disabled during the sharing test.
+While sharing, **Scan UI** or a typed query inspects the latest frame locally. Unchanged grayscale tiles reuse previous OCR. Results show positions relative to the shared frame, not desktop reticles: the portal does not establish a Hyprland window address. The shield checks compositor focus and the selected desktop target, so do not share a sensitive window or enter secrets in it.
+
+Closing a Hyprland window invalidates the last shared frame and any pending OCR. Since the portal doesn't identify the window by address, Waypilot waits up to one second for fresh video. If none arrives it closes the session. This can also stop a stalled or unusually slow stream when an unrelated window closes.
+
+Choose **Stop sharing** or press `Esc` to revoke the session. After cancellation, failure or revocation, share again or choose **Use region mode** explicitly. The CLI `inspect` command still uses `grim`.
+
+## Searching for text
+
+Type `text "waypilot for the win"` or simply `"waypilot for the win"` to require the whole phrase. Quoted searches ignore case and extra whitespace, but preserve word order, punctuation and words such as `for` and `the`. The phrase can span neighboring OCR boxes on the same line. `"win"` won't match `Window`. Unquoted queries prefer exact labels and phrases before offering possible keyword matches.
 
 ## Keyboard shortcuts (in-app)
 
@@ -57,7 +68,7 @@ In the live HUD, choose **Test share** to open the desktop portal picker. Select
 | `?` / `F1` | Toggle keyboard shortcut reference |
 | `Ctrl+Q` | Quit Waypilot |
 
-Hyprland desktop events cancel pending live scans and pause active live guidance. A periodic check covers geometry changes that don't emit events. Returning to a workspace doesn't automatically restart capture. The session keeps the last 200 transitions in memory, with monotonic timestamps, phase labels, generation numbers and policy decisions only.
+Hyprland desktop events cancel pending region scans and pause active region guidance. A periodic check covers geometry changes that don't emit events. Returning to a workspace doesn't automatically restart capture. The session keeps the last 200 transitions in memory, with monotonic timestamps, phase labels, generation numbers and policy decisions only.
 
 ## License
 
