@@ -1,0 +1,13 @@
+use std::process::Command;
+
+#[test]
+fn conflicting_capture_modes_are_rejected_before_desktop_access() {
+    let output = Command::new(env!("CARGO_BIN_EXE_waypilot"))
+        .args(["inspect", "--accessibility-only", "--ocr-only"])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("--accessibility-only") && error.contains("--ocr-only"));
+}

@@ -76,6 +76,9 @@ pub(super) fn search(query: &str, elements: &[GroundedElement]) -> Results {
 }
 
 fn adjacent(a: &GroundedElement, b: &GroundedElement) -> bool {
+    if a.semantic.is_some() || b.semantic.is_some() {
+        return false;
+    }
     let (a, b) = (a.overlay_bounds, b.overlay_bounds);
     let gap = b.x - (a.x + a.width);
     let height = a.height.min(b.height);
@@ -146,6 +149,7 @@ mod tests {
                 text: UntrustedObservation::new(text.to_owned()),
                 overlay_bounds: LogicalRect::new(x, y, text.len() as f64 * 8., 16.),
                 confidence: 0.95,
+                semantic: None,
             })
             .collect();
         GroundingSnapshot {
@@ -154,6 +158,7 @@ mod tests {
             buffer_size: (800, 600),
             elapsed_ms: 1,
             cached_tiles: 0,
+            accessibility: None,
             total_tiles: 1,
             elements,
         }

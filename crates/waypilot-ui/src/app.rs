@@ -447,7 +447,7 @@ impl UiState {
                 self.guidance_summary
                     .set_text("Scanning target window controls locally…");
                 self.step_detail_label
-                    .set_text("Parallel in-memory OCR running (press Esc anytime to cancel).");
+                    .set_text("Looking for controls locally (press Esc anytime to cancel).");
                 self.step_nav_box.set_visible(false);
             }
             _ => {
@@ -582,7 +582,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     let scan_btn = gtk4::Button::with_label("Scan UI");
     scan_btn.add_css_class("wp-ghost-btn");
     scan_btn.set_tooltip_text(Some(
-        "Scan the shared window or the selected screen region (Ctrl+D)",
+        "Scan shared pixels, or inspect the selected region using OCR and accessibility labels (Ctrl+D)",
     ));
 
     let shot_btn = gtk4::Button::with_label("Shot");

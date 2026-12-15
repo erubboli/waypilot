@@ -3,7 +3,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use waypilot_core::demo::synthetic_desktop_context;
 use waypilot_core::policy::SensitiveShield;
-use waypilot_grounding::{build_grounded_guidance, inspect_live_window};
+use waypilot_grounding::{
+    build_grounded_guidance, inspect_accessible_window, inspect_live_window, inspect_region_ocr,
+};
 use waypilot_hyprland::doctor::run_doctor;
 use waypilot_hyprland::ipc::query_live_desktop_context;
 use waypilot_ui::app::{GuiLaunchOptions, run_gui};
@@ -50,8 +52,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Capture the active window in memory and run local OCR UI grounding (zero disk writes).
+    /// Inspect the focused window locally with AT-SPI2 and region OCR by default.
     Inspect {
+        /// Use only AT-SPI2 controls for the focused window, without capturing pixels.
+        #[arg(long, conflicts_with = "ocr_only")]
+        accessibility_only: bool,
+        /// Inspect the screen region with OCR only, without querying AT-SPI2.
+        #[arg(long)]
+        ocr_only: bool,
         /// Optional UI label or control query to locate (e.g. "File", "Settings", "ROADMAP").
         #[arg(short, long, default_value = "")]
         query: String,
@@ -172,7 +180,12 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some(Commands::Inspect { query, json }) => {
+        Some(Commands::Inspect {
+            query,
+            json,
+            accessibility_only,
+            ocr_only,
+        }) => {
             let ctx = match query_live_desktop_context() {
                 Ok(c) => c,
                 Err(err) => {
@@ -190,7 +203,14 @@ fn main() -> ExitCode {
                 eprintln!("Refusing to inspect protected window: {verdict:?}");
                 return ExitCode::FAILURE;
             }
-            match inspect_live_window(win, mon, None) {
+            let inspection = if accessibility_only {
+                inspect_accessible_window(win, mon)
+            } else if ocr_only {
+                inspect_region_ocr(win, mon)
+            } else {
+                inspect_live_window(win, mon, None)
+            };
+            match inspection {
                 Ok(snapshot) => {
                     let plan = build_grounded_guidance(&query, &snapshot);
                     if json {
@@ -200,6 +220,12 @@ fn main() -> ExitCode {
                         });
                         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
                     } else {
+                        if let Some(report) = &snapshot.accessibility {
+                            println!(
+                                "AT-SPI2: {:?} · {} controls · {} ms",
+                                report.status, report.controls, report.elapsed_ms
+                            );
+                        }
                         println!("{}", plan.summary);
                         for step in &plan.steps {
                             println!(

@@ -1,3 +1,4 @@
+pub mod accessibility;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -20,6 +21,8 @@ use waypilot_core::policy::UntrustedObservation;
 
 #[derive(Debug, Error)]
 pub enum GroundingError {
+    #[error("Inspection blocked by the sensitive window shield")]
+    Protected,
     #[error("Inspection cancelled")]
     Cancelled,
     #[error(transparent)]
@@ -50,6 +53,8 @@ pub struct GroundedElement {
     pub text: UntrustedObservation<String>,
     pub overlay_bounds: LogicalRect,
     pub confidence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<accessibility::SemanticInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +66,8 @@ pub struct GroundingSnapshot {
     pub cached_tiles: usize,
     pub total_tiles: usize,
     pub elements: Vec<GroundedElement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility: Option<accessibility::Report>,
 }
 
 #[derive(Debug, Clone)]
@@ -277,8 +284,26 @@ fn parse_raw_tsv_words(
     words
 }
 
-/// Deduplicates overlapping word detections across tile seams, merges multi-word UI labels,
-/// sorts in natural top-to-bottom reading order, and maps to monitor-local overlay coordinates.
+// Anchor each row to its first vertical center. Fixed pixel bands can put
+// words with descenders after the rest of their own line.
+fn reading_order<T>(mut items: &mut [T], bounds: impl Fn(&T) -> LogicalRect) {
+    items.sort_by(|a, b| bounds(a).center().1.total_cmp(&bounds(b).center().1));
+    while let Some(first) = items.first() {
+        let anchor = bounds(first);
+        let n = 1 + items[1..]
+            .iter()
+            .take_while(|item| {
+                let b = bounds(item);
+                b.center().1 - anchor.center().1 <= anchor.height.min(b.height) * 0.45
+            })
+            .count();
+        let (row, rest) = items.split_at_mut(n);
+        row.sort_by(|a, b| bounds(a).x.total_cmp(&bounds(b).x));
+        items = rest;
+    }
+}
+
+/// Deduplicate overlapping word detections, merge nearby labels and map their coordinates.
 fn finalize_words_to_elements(
     mut words: Vec<RawTsvWord>,
     buffer_size: (u32, u32),
@@ -311,22 +336,10 @@ fn finalize_words_to_elements(
         }
     }
 
-    // 2. Anchor each row to its first vertical center. Fixed pixel bands can
-    // put a word with descenders after the rest of its own line.
-    let center = |w: &RawTsvWord| w.top + w.height * 0.5;
-    deduped.sort_by(|a, b| center(a).total_cmp(&center(b)));
-    let mut remaining = deduped.as_mut_slice();
-    while let Some(anchor) = remaining.first() {
-        let len = 1 + remaining[1..]
-            .iter()
-            .take_while(|word| {
-                center(word) - center(anchor) <= word.height.min(anchor.height) * 0.45
-            })
-            .count();
-        let (row, rest) = remaining.split_at_mut(len);
-        row.sort_by(|a, b| a.left.total_cmp(&b.left));
-        remaining = rest;
-    }
+    // 2. Put neighboring fragments in reading order before merging.
+    reading_order(&mut deduped, |w| {
+        LogicalRect::new(w.left, w.top, w.width, w.height)
+    });
 
     // 3. Merge tightly adjacent words on the same horizontal baseline (`Export` + `As`),
     // while keeping spaced menu items (`Antigravity   Workspace   View`) distinct.
@@ -389,6 +402,7 @@ fn finalize_words_to_elements(
             text: UntrustedObservation::new(item.text),
             overlay_bounds,
             confidence: (item.conf / 100.0).clamp(0.0, 1.0),
+            semantic: None,
         });
     }
 
@@ -580,19 +594,94 @@ pub fn inspect_live_window(
     inspect_live_cancellable(window, monitor, hud_exclusion, &Cancellation::default())
 }
 
+pub fn inspect_region_ocr(
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+) -> Result<GroundingSnapshot, GroundingError> {
+    if !waypilot_core::policy::SensitiveShield::default()
+        .evaluate_window(window)
+        .is_allowed()
+    {
+        return Err(GroundingError::Protected);
+    }
+    inspect_session(
+        &mut CaptureSession::new(GrimRegion),
+        window,
+        monitor,
+        None,
+        &Cancellation::default(),
+    )
+}
+
 pub fn inspect_live_cancellable(
     window: &WindowInfo,
     monitor: &MonitorInfo,
     hud_exclusion: Option<LogicalRect>,
     cancel: &Cancellation,
 ) -> Result<GroundingSnapshot, GroundingError> {
-    inspect_session(
-        &mut CaptureSession::new(GrimRegion),
-        window,
-        monitor,
-        hud_exclusion,
-        cancel,
-    )
+    if !waypilot_core::policy::SensitiveShield::default()
+        .evaluate_window(window)
+        .is_allowed()
+    {
+        return Err(GroundingError::Protected);
+    }
+    cancel.check()?;
+    let start = Instant::now();
+    let (ocr, scan) = thread::scope(|scope| {
+        let task = scope.spawn(|| accessibility::discover(window, monitor, hud_exclusion, cancel));
+        let ocr = inspect_session(
+            &mut CaptureSession::new(GrimRegion),
+            window,
+            monitor,
+            hud_exclusion,
+            cancel,
+        );
+        (ocr, task.join().ok())
+    });
+    cancel.check()?;
+    let Some(scan) = scan else {
+        return ocr;
+    };
+    let mut snapshot = match ocr {
+        Ok(snapshot) => snapshot,
+        Err(_) if !scan.elements.is_empty() => semantic_snapshot(window),
+        Err(err) => return Err(err),
+    };
+    if !scan.elements.is_empty() {
+        accessibility::fuse(&mut snapshot.elements, scan.elements);
+    }
+    snapshot.accessibility = Some(scan.report);
+    snapshot.elapsed_ms = start.elapsed().as_millis() as u64;
+    Ok(snapshot)
+}
+
+fn semantic_snapshot(window: &WindowInfo) -> GroundingSnapshot {
+    GroundingSnapshot {
+        window_app_id: window.app_id.clone(),
+        window_title: window.title.clone(),
+        buffer_size: (0, 0),
+        elapsed_ms: 0,
+        cached_tiles: 0,
+        total_tiles: 0,
+        elements: Vec::new(),
+        accessibility: None,
+    }
+}
+
+/// Read the selected application's controls without starting a capture or OCR worker.
+pub fn inspect_accessible_window(
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+) -> Result<GroundingSnapshot, GroundingError> {
+    let scan = accessibility::discover(window, monitor, None, &Cancellation::default());
+    if scan.report.status == accessibility::Status::Protected {
+        return Err(GroundingError::Protected);
+    }
+    let mut snapshot = semantic_snapshot(window);
+    accessibility::fuse(&mut snapshot.elements, scan.elements);
+    snapshot.elapsed_ms = scan.report.elapsed_ms;
+    snapshot.accessibility = Some(scan.report);
+    Ok(snapshot)
 }
 
 pub fn inspect_session<B: CaptureBackend>(
@@ -624,6 +713,7 @@ pub fn inspect_session<B: CaptureBackend>(
         cached_tiles,
         total_tiles,
         elements,
+        accessibility: None,
     })
 }
 
@@ -657,6 +747,7 @@ pub fn inspect_shared_frame(
         cached_tiles,
         total_tiles,
         elements,
+        accessibility: None,
     };
     let mut plan = build_grounded_guidance(query, &snapshot);
     for step in &mut plan.steps {
@@ -707,6 +798,7 @@ pub fn inspect_png_cancellable(
         cached_tiles: 0,
         total_tiles: 1,
         elements,
+        accessibility: None,
     })
 }
 
@@ -773,10 +865,55 @@ fn score_element_against_terms(label: &str, primary_terms: &[String]) -> (usize,
     (coverage, score)
 }
 
+fn describe_element(el: &GroundedElement) -> String {
+    let bounds = el.overlay_bounds;
+    let evidence = match &el.semantic {
+        None => format!("{:.0}% OCR confidence", el.confidence * 100.),
+        Some(meta) => format!(
+            "{} · {}{}",
+            meta.role,
+            if meta.enabled { "enabled" } else { "disabled" },
+            if meta.ocr_confirmed {
+                " · AT-SPI2 + OCR"
+            } else {
+                " · AT-SPI2"
+            }
+        ),
+    };
+    format!(
+        "Located at ({:.0}, {:.0}) [{:.0}×{:.0}] · {evidence}",
+        bounds.x, bounds.y, bounds.width, bounds.height
+    )
+}
+
 /// Builds an honest, grounded visual guidance plan from **actual detected screen elements**.
 pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> GuidancePlan {
+    let mut plan = build_plan(query, snapshot);
+    if let Some(report) = &snapshot.accessibility {
+        if snapshot.total_tiles == 0 {
+            plan.provider_label = "local/atspi".into();
+            if snapshot.elements.is_empty() {
+                plan.summary = format!(
+                    "No accessible controls resolved ({:?}). No pixels captured.",
+                    report.status
+                );
+            }
+        } else if report.controls > 0 {
+            plan.provider_label = "local/atspi+ocr".into();
+        }
+        if let Some(hint) = &report.hint {
+            plan.summary.push(' ');
+            plan.summary.push_str(hint);
+        }
+    }
+    plan
+}
+
+fn build_plan(query: &str, snapshot: &GroundingSnapshot) -> GuidancePlan {
     let trimmed_q = query.trim();
-    let cache_tag = if snapshot.cached_tiles > 0 {
+    let cache_tag = if snapshot.total_tiles == 0 {
+        format!("{} ms · AT-SPI2", snapshot.elapsed_ms)
+    } else if snapshot.cached_tiles > 0 {
         format!(
             "{} ms · {}/{} tiles cached",
             snapshot.elapsed_ms, snapshot.cached_tiles, snapshot.total_tiles
@@ -793,7 +930,7 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
         if snapshot.elements.is_empty() {
             return GuidancePlan {
                 summary: format!(
-                    "Scanned `{}` ({cache_tag}) — no readable text labels detected.",
+                    "Scanned `{}` ({cache_tag}) — no visible labels or controls detected.",
                     snapshot.window_app_id
                 ),
                 provider_label: "local/tesseract-tiled-ocr".into(),
@@ -834,13 +971,7 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
                 GuidanceStep {
                     index: step_num,
                     instruction: format!("Detected UI target: \"{label_txt}\""),
-                    rationale: format!(
-                        "Grounded live in `{}` at ({:.0}, {:.0}) · {:.0}% OCR confidence",
-                        snapshot.window_app_id,
-                        el.overlay_bounds.x,
-                        el.overlay_bounds.y,
-                        el.confidence * 100.0
-                    ),
+                    rationale: describe_element(el),
                     annotations: vec![Annotation {
                         id: format!("ocr-{}", el.id),
                         label: format!("{step_num} · {label_txt}"),
@@ -922,14 +1053,7 @@ pub fn build_grounded_guidance(query: &str, snapshot: &GroundingSnapshot) -> Gui
                     },
                     snapshot.window_app_id
                 ),
-                rationale: format!(
-                    "Located at ({:.0}, {:.0}) [{:.0}×{:.0} px] · {:.0}% confidence",
-                    el.overlay_bounds.x,
-                    el.overlay_bounds.y,
-                    el.overlay_bounds.width,
-                    el.overlay_bounds.height,
-                    el.confidence * 100.0
-                ),
+                rationale: describe_element(el),
                 annotations: vec![Annotation {
                     id: format!("match-{}-{step_num}", el.id),
                     label: label_txt.clone(),
@@ -1101,6 +1225,7 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             cached_tiles: 0,
             total_tiles: 16,
             elements: elems,
+            accessibility: None,
         };
 
         let missing = build_grounded_guidance("Where is the File menu?", &snap);
