@@ -11,6 +11,8 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 | Crate | Purpose |
 |---|---|
 | `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
+| `crates/waypilot-grounding` | In-memory region capture, cancellable tiled Tesseract OCR, ephemeral cache and control matching |
+| `crates/waypilot-runtime` | Headless scan orchestration, cancellation, shield transitions and result delivery for the HUD |
 | `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
 | `crates/waypilot-ui` | GTK4 + `gtk4-layer-shell` compact floating assistant bar + separate click-through annotation overlay canvas dynamically themed from Omarchy |
 | `crates/waypilot-cli` | Unified `waypilot` binary (`waypilot` / `waypilot gui`, `waypilot doctor --json`, `waypilot context --json`, `waypilot stop`) |
@@ -20,6 +22,9 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 ```bash
 # Run unit & integration tests
 cargo test --workspace
+
+# Time cold and warm OCR tiles on a blank synthetic 4K frame (requires Tesseract)
+cargo test --release -p waypilot-grounding synthetic_4k_tile_timings -- --ignored --nocapture
 
 # Inspect live Wayland, Hyprland, Portal, PipeWire, AT-SPI2, OCR & Omarchy agent capabilities
 cargo run -p waypilot-cli -- doctor

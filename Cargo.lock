@@ -902,6 +902,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "waypilot-runtime"
+version = "0.1.0"
+dependencies = [
+ "waypilot-core",
+ "waypilot-grounding",
+]
+
+[[package]]
 name = "waypilot-ui"
 version = "0.1.0"
 dependencies = [
@@ -911,8 +919,8 @@ dependencies = [
  "serde_json",
  "thiserror",
  "waypilot-core",
- "waypilot-grounding",
  "waypilot-hyprland",
+ "waypilot-runtime",
 ]
 
 [[package]]

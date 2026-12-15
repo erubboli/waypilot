@@ -1,0 +1,163 @@
+//! Headless session orchestration shared by desktop frontends.
+use std::path::PathBuf;
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread;
+use std::time::Duration;
+use waypilot_core::annotations::GuidancePlan;
+use waypilot_core::context::{LogicalRect, MonitorInfo, WindowInfo};
+use waypilot_core::policy::ShieldVerdict;
+use waypilot_core::session::{SessionCoordinator, SessionPhase};
+use waypilot_grounding::{
+    Cancellation, GroundingError, build_grounded_guidance, clear_ephemeral_tile_cache,
+    inspect_live_cancellable, inspect_png_cancellable,
+};
+
+#[cfg(test)]
+mod tests;
+
+type Completion = Result<GuidancePlan, GroundingError>;
+
+struct Pending {
+    generation: u64,
+    cancel: Cancellation,
+    result: mpsc::Receiver<Completion>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Default)]
+pub struct Runtime {
+    state: SessionCoordinator,
+    pending: Option<Pending>,
+}
+
+impl Runtime {
+    pub fn state(&self) -> &SessionCoordinator {
+        &self.state
+    }
+
+    pub fn set_screenshot(&mut self, path: Option<String>) {
+        self.clear_annotations();
+        self.state.loaded_screenshot_path = path;
+    }
+
+    pub fn prev_step(&mut self) -> bool {
+        self.state.prev_step()
+    }
+    pub fn next_step(&mut self) -> bool {
+        self.state.next_step()
+    }
+
+    pub fn clear_annotations(&mut self) {
+        self.pending = None;
+        self.state.clear_annotations();
+    }
+
+    pub fn apply_shield(&mut self, verdict: ShieldVerdict) {
+        if !verdict.is_allowed() && !matches!(self.state.phase, SessionPhase::ShieldPaused { .. }) {
+            self.pending = None;
+            clear_ephemeral_tile_cache();
+        }
+        self.state.apply_shield(verdict);
+    }
+
+    pub fn emergency_stop(&mut self) {
+        self.pending = None;
+        self.state.emergency_stop();
+        clear_ephemeral_tile_cache();
+    }
+
+    fn begin(&mut self) -> Option<u64> {
+        if matches!(self.state.phase, SessionPhase::ShieldPaused { .. }) {
+            return None;
+        }
+        self.clear_annotations();
+        Some(self.state.begin_thinking())
+    }
+
+    pub fn show_demo(&mut self, plan: GuidancePlan) {
+        if let Some(generation) = self.begin() {
+            self.state.apply_plan(generation, plan);
+        }
+    }
+
+    pub fn inspect_png(
+        &mut self,
+        query: String,
+        path: PathBuf,
+        bounds: LogicalRect,
+        monitor: MonitorInfo,
+    ) {
+        self.start(move |cancel| {
+            let snapshot = inspect_png_cancellable(&path, bounds, &monitor, cancel)?;
+            cancel.check()?;
+            Ok(build_grounded_guidance(&query, &snapshot))
+        });
+    }
+
+    pub fn inspect_live(
+        &mut self,
+        query: String,
+        window: WindowInfo,
+        monitor: MonitorInfo,
+        exclusion: Option<LogicalRect>,
+    ) {
+        self.start(move |cancel| {
+            // Let the compositor remove old reticles before acquiring pixels.
+            thread::sleep(Duration::from_millis(35));
+            cancel.check()?;
+            let snapshot = inspect_live_cancellable(&window, &monitor, exclusion, cancel)?;
+            cancel.check()?;
+            Ok(build_grounded_guidance(&query, &snapshot))
+        });
+    }
+
+    fn start(&mut self, job: impl FnOnce(&Cancellation) -> Completion + Send + 'static) {
+        let Some(generation) = self.begin() else {
+            return;
+        };
+        let (tx, result) = mpsc::sync_channel(1);
+        let cancel = Cancellation::default();
+        self.pending = Some(Pending {
+            generation,
+            cancel: cancel.clone(),
+            result,
+        });
+        thread::spawn(move || {
+            if cancel.check().is_ok() {
+                let _ = tx.send(job(&cancel));
+            }
+        });
+    }
+
+    /// Nonblocking: only the current request's receiver can publish a result.
+    pub fn poll(&mut self) -> Option<Result<(), GroundingError>> {
+        let pending = self.pending.as_ref()?;
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                Err(GroundingError::OcrFailed("Inspection worker exited".into()))
+            }
+        };
+        let generation = pending.generation;
+        self.pending = None;
+        if generation != self.state.generation() || self.state.phase != SessionPhase::Thinking {
+            return None;
+        }
+        Some(match result {
+            Ok(plan) => {
+                self.state.apply_plan(generation, plan);
+                Ok(())
+            }
+            Err(err) => {
+                self.state.phase = SessionPhase::Idle;
+                Err(err)
+            }
+        })
+    }
+}

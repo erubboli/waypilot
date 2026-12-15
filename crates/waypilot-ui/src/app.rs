@@ -1,9 +1,6 @@
 use std::cell::RefCell;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{self, Sender};
-use std::thread;
 use std::time::Duration;
 
 use gtk4::gdk;
@@ -13,13 +10,10 @@ use gtk4::prelude::*;
 use waypilot_core::context::{DesktopContext, LogicalRect, MonitorInfo, WindowInfo};
 use waypilot_core::demo::{synthetic_desktop_context, synthetic_guidance_plan};
 use waypilot_core::policy::SensitiveShield;
-use waypilot_core::session::{SessionCoordinator, SessionPhase};
+use waypilot_core::session::SessionPhase;
 use waypilot_core::theme::OmarchyTheme;
-use waypilot_grounding::{
-    GroundingSnapshot, build_grounded_guidance, clear_ephemeral_tile_cache, inspect_live_window,
-    inspect_local_png_file,
-};
 use waypilot_hyprland::ipc::query_live_desktop_context;
+use waypilot_runtime::Runtime;
 
 use crate::control::{ControlCommand, control_socket_path, spawn_control_listener};
 use crate::layer_shell::{self, Edge, KeyboardMode, Layer};
@@ -31,21 +25,14 @@ pub struct GuiLaunchOptions {
     pub auto_start_demo_overlay: bool,
 }
 
-struct AsyncGroundingResult {
-    req_gen: u64,
-    query: String,
-    outcome: Result<GroundingSnapshot, String>,
-}
-
 struct UiState {
-    session: SessionCoordinator,
+    session: Runtime,
     shield: SensitiveShield,
     context: DesktopContext,
     /// Optional user-pinned target window address (cycles with Target button or `Ctrl+Tab`).
     pinned_window_address: Option<String>,
     force_demo: bool,
     status_notice: Option<String>,
-    scan_tx: Sender<AsyncGroundingResult>,
     theme: OmarchyTheme,
     css_provider: gtk4::CssProvider,
     overlay: AnnotationOverlay,
@@ -135,7 +122,13 @@ impl UiState {
         };
 
         let corner_rounding = next_ctx.corner_rounding;
+        let previous = self.selected_window();
         self.context = next_ctx;
+        if previous != self.selected_window()
+            && self.session.state().loaded_screenshot_path.is_none()
+        {
+            self.session.clear_annotations();
+        }
 
         // Clear stale pin if that window closed.
         if let Some(addr) = &self.pinned_window_address
@@ -166,7 +159,13 @@ impl UiState {
     /// Runs live grounded UI inspection on the target window (or loaded screenshot),
     /// placing reticles ONLY on controls that actually exist on screen.
     fn execute_grounded_query(&mut self, query: &str) {
-        if matches!(self.session.phase, SessionPhase::ShieldPaused { .. }) {
+        if let Some(win) = self.selected_window() {
+            self.session.apply_shield(self.shield.evaluate_window(&win));
+        }
+        if matches!(
+            self.session.state().phase,
+            SessionPhase::ShieldPaused { .. }
+        ) {
             self.sync_widgets();
             return;
         }
@@ -190,36 +189,24 @@ impl UiState {
                     (b.width, b.height)
                 })
                 .unwrap_or((1920.0, 1080.0));
-            let req_gen = self.session.begin_thinking();
-            let plan = synthetic_guidance_plan(query, mon_size);
-            let _ = self.session.apply_plan(req_gen, plan);
+            self.session
+                .show_demo(synthetic_guidance_plan(query, mon_size));
             self.sync_widgets();
             return;
         }
 
         // 2. If user loaded a local screenshot file via Ctrl+O, ground asynchronously against that image.
         if let (Some(shot_path), Some(mon)) = (
-            self.session.loaded_screenshot_path.clone(),
+            self.session.state().loaded_screenshot_path.clone(),
             target_mon.clone(),
         ) {
-            let req_gen = self.session.begin_thinking();
-            self.sync_widgets();
             let bounds = target_win
                 .as_ref()
                 .map(|w| w.bounds)
                 .unwrap_or_else(|| mon.logical_bounds());
-            let tx = self.scan_tx.clone();
-            let q_owned = query.to_string();
-            let path_buf = PathBuf::from(shot_path);
-            thread::spawn(move || {
-                let outcome = inspect_local_png_file(Path::new(&path_buf), bounds, &mon)
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(AsyncGroundingResult {
-                    req_gen,
-                    query: q_owned,
-                    outcome,
-                });
-            });
+            self.session
+                .inspect_png(query.into(), shot_path.into(), bounds, mon);
+            self.sync_widgets();
             return;
         }
 
@@ -243,43 +230,13 @@ impl UiState {
             108.0,
         ));
 
-        let req_gen = self.session.begin_thinking();
-        self.sync_widgets();
-
-        let tx = self.scan_tx.clone();
-        let q_owned = query.to_string();
-        thread::spawn(move || {
-            // Brief 35ms settle so Hyprland composites a clean frame after old reticles hide.
-            thread::sleep(Duration::from_millis(35));
-            let outcome = inspect_live_window(&win, &mon, hud_exclusion).map_err(|e| e.to_string());
-            let _ = tx.send(AsyncGroundingResult {
-                req_gen,
-                query: q_owned,
-                outcome,
-            });
-        });
-    }
-
-    fn apply_async_grounding(&mut self, msg: AsyncGroundingResult) {
-        if msg.req_gen != self.session.generation() {
-            return;
-        }
-        match msg.outcome {
-            Ok(snapshot) => {
-                let plan = build_grounded_guidance(&msg.query, &snapshot);
-                let _ = self.session.apply_plan(msg.req_gen, plan);
-            }
-            Err(err) => {
-                self.session.phase = SessionPhase::Idle;
-                self.status_notice = Some(format!("Inspection error: {err}"));
-            }
-        }
+        self.session
+            .inspect_live(query.into(), win, mon, hud_exclusion);
         self.sync_widgets();
     }
 
     fn trigger_emergency_stop(&mut self) {
         self.session.emergency_stop();
-        clear_ephemeral_tile_cache();
         self.status_notice = None;
         self.sync_widgets();
     }
@@ -293,7 +250,8 @@ impl UiState {
             self.phase_chip.remove_css_class(cls);
         }
 
-        match &self.session.phase {
+        let session = self.session.state();
+        match &session.phase {
             SessionPhase::Guiding => {
                 self.status_dot.add_css_class("wp-dot-guiding");
                 self.phase_chip.add_css_class("wp-state-chip-guiding");
@@ -341,7 +299,7 @@ impl UiState {
 
         // 3. Progressive disclosure drawer: ONLY visible when there is active output!
         let mut show_drawer = false;
-        match &self.session.phase {
+        match &session.phase {
             SessionPhase::ShieldPaused { reason } => {
                 show_drawer = true;
                 self.guidance_summary
@@ -366,15 +324,15 @@ impl UiState {
                 self.step_nav_box.set_visible(false);
             }
             _ => {
-                if let Some(plan) = &self.session.active_plan {
+                if let Some(plan) = &session.active_plan {
                     show_drawer = true;
                     self.guidance_summary.set_text(&plan.summary);
-                    if let Some(step) = plan.steps.get(self.session.current_step_idx) {
+                    if let Some(step) = plan.steps.get(session.current_step_idx) {
                         self.step_detail_label
                             .set_text(&format!("{}  —  {}", step.instruction, step.rationale));
                         self.step_counter_label.set_text(&format!(
                             "{} / {}",
-                            self.session.current_step_idx + 1,
+                            session.current_step_idx + 1,
                             plan.steps.len()
                         ));
                         self.step_nav_box.set_visible(true);
@@ -395,7 +353,7 @@ impl UiState {
         self.drawer_revealer_box.set_visible(show_drawer);
 
         // 4. Optional ephemeral local screenshot preview
-        if let Some(path) = &self.session.loaded_screenshot_path {
+        if let Some(path) = &session.loaded_screenshot_path {
             self.screenshot_name_label
                 .set_text(&format!("󰄀 Ephemeral shot: {path}"));
             self.screenshot_box.set_visible(true);
@@ -405,7 +363,7 @@ impl UiState {
         }
 
         // 5. Update 100% click-through reticle overlay
-        let active_anns = self.session.current_annotations().to_vec();
+        let active_anns = session.current_annotations().to_vec();
         self.overlay.set_annotations(active_anns);
     }
 }
@@ -632,16 +590,13 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     shell.append(&shortcuts_box);
     pill_win.set_child(Some(&shell));
 
-    let (scan_tx, scan_rx) = mpsc::channel::<AsyncGroundingResult>();
-
     let state = Rc::new(RefCell::new(UiState {
-        session: SessionCoordinator::new(),
+        session: Runtime::default(),
         shield: SensitiveShield::default(),
         context: initial_ctx,
         pinned_window_address: None,
         force_demo: options.force_demo,
         status_notice: None,
-        scan_tx,
         theme: initial_theme,
         css_provider,
         overlay: overlay.clone(),
@@ -660,12 +615,17 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     }));
 
     state.borrow_mut().sync_widgets();
+    let shutdown = Rc::clone(&state);
+    app.connect_shutdown(move |_| shutdown.borrow_mut().session.emergency_stop());
 
     if options.auto_start_demo_overlay {
         let st = Rc::clone(&state);
         // Delay slightly so layer-shell maps cleanly before initial live window scan.
         glib::timeout_add_local_once(Duration::from_millis(120), move || {
-            st.borrow_mut().execute_grounded_query("");
+            let mut s = st.borrow_mut();
+            if s.session.state().generation() == 0 {
+                s.execute_grounded_query("");
+            }
         });
     }
 
@@ -741,8 +701,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         let st = Rc::clone(&state);
         clear_shot_btn.connect_clicked(move |_| {
             let mut s = st.borrow_mut();
-            s.session.loaded_screenshot_path = None;
-            s.session.clear_annotations();
+            s.session.set_screenshot(None);
             s.sync_widgets();
         });
     }
@@ -786,7 +745,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
             }
             if ctrl && (key == gdk::Key::d || key == gdk::Key::D) {
                 let mut s = st.borrow_mut();
-                if s.session.active_plan.is_some() {
+                if s.session.state().active_plan.is_some() {
                     s.session.clear_annotations();
                     s.status_notice = None;
                     s.sync_widgets();
@@ -814,8 +773,10 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     {
         let st = Rc::clone(&state);
         glib::timeout_add_local(Duration::from_millis(25), move || {
-            while let Ok(msg) = scan_rx.try_recv() {
-                st.borrow_mut().apply_async_grounding(msg);
+            let mut s = st.borrow_mut();
+            if let Some(result) = s.session.poll() {
+                s.status_notice = result.err().map(|err| format!("Inspection error: {err}"));
+                s.sync_widgets();
             }
             glib::ControlFlow::Continue
         });
@@ -839,7 +800,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
                 match cmd {
                     ControlCommand::Stop => s.trigger_emergency_stop(),
                     ControlCommand::ToggleDemo => {
-                        if s.session.active_plan.is_some() {
+                        if s.session.state().active_plan.is_some() {
                             s.session.clear_annotations();
                             s.status_notice = None;
                             s.sync_widgets();
@@ -871,13 +832,17 @@ fn open_screenshot_via_portal(parent: &gtk4::ApplicationWindow, state: Rc<RefCel
         .modal(true)
         .build();
 
+    let generation = state.borrow().session.state().generation();
     dialog.open(Some(parent), gio::Cancellable::NONE, move |res| {
         if let Ok(file) = res
             && let Some(path) = file.path()
         {
             let mut st = state.borrow_mut();
+            if generation != st.session.state().generation() {
+                return;
+            }
             st.screenshot_picture.set_file(Some(&file));
-            st.session.loaded_screenshot_path = Some(path.display().to_string());
+            st.session.set_screenshot(Some(path.display().to_string()));
             st.execute_grounded_query("");
         }
     });

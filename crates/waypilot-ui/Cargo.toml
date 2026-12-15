@@ -11,7 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 waypilot-core = { path = "../waypilot-core" }
-waypilot-grounding = { path = "../waypilot-grounding" }
+waypilot-runtime = { path = "../waypilot-runtime" }
 waypilot-hyprland = { path = "../waypilot-hyprland" }
 
 [build-dependencies]

@@ -78,7 +78,10 @@ impl SessionCoordinator {
     /// the current session generation (preventing post-stop zombie updates).
     pub fn apply_plan(&mut self, request_generation: u64, plan: GuidancePlan) -> bool {
         if request_generation != self.generation_counter
-            || matches!(self.phase, SessionPhase::Stopped)
+            || matches!(
+                self.phase,
+                SessionPhase::Stopped | SessionPhase::ShieldPaused { .. }
+            )
         {
             return false;
         }
@@ -91,15 +94,16 @@ impl SessionCoordinator {
     pub fn apply_shield(&mut self, verdict: ShieldVerdict) {
         match verdict {
             ShieldVerdict::Paused { reason } => {
+                if !matches!(self.phase, SessionPhase::ShieldPaused { .. }) {
+                    self.generation_counter += 1;
+                    self.active_plan = None;
+                    self.current_step_idx = 0;
+                }
                 self.phase = SessionPhase::ShieldPaused { reason };
             }
             ShieldVerdict::Allowed => {
                 if matches!(self.phase, SessionPhase::ShieldPaused { .. }) {
-                    self.phase = if self.active_plan.is_some() {
-                        SessionPhase::Guiding
-                    } else {
-                        SessionPhase::Idle
-                    };
+                    self.phase = SessionPhase::Idle;
                 }
             }
         }
@@ -140,7 +144,10 @@ impl SessionCoordinator {
     pub fn clear_annotations(&mut self) {
         self.active_plan = None;
         self.current_step_idx = 0;
-        if matches!(self.phase, SessionPhase::Guiding) {
+        if matches!(self.phase, SessionPhase::Thinking) {
+            self.generation_counter += 1;
+        }
+        if matches!(self.phase, SessionPhase::Guiding | SessionPhase::Thinking) {
             self.phase = SessionPhase::Idle;
         }
     }
@@ -154,5 +161,24 @@ impl SessionCoordinator {
         self.mode = OperatingMode::GuidanceOnly;
         self.cloud_consent.revoke();
         self.phase = SessionPhase::Stopped;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::synthetic_guidance_plan;
+
+    #[test]
+    fn shield_invalidates_requests_even_after_it_lifts() {
+        let mut session = SessionCoordinator::new();
+        let request = session.begin_thinking();
+        session.apply_shield(ShieldVerdict::Paused {
+            reason: "test".into(),
+        });
+        let plan = synthetic_guidance_plan("", (800., 600.));
+        assert!(!session.apply_plan(request, plan.clone()));
+        session.apply_shield(ShieldVerdict::Allowed);
+        assert!(!session.apply_plan(request, plan));
     }
 }
