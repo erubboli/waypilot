@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+atspi = { version = "0.29", default-features = false, features = ["proxies", "zbus"] }
+async-io = "2"
+futures-util = "0.3"
 waypilot-perception = { path = "../waypilot-perception" }
 serde.workspace = true
 serde_json.workspace = true
@@ -12,4 +15,5 @@ thiserror.workspace = true
 waypilot-core = { path = "../waypilot-core" }
 
 [dev-dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io"] }
 tempfile = "3"

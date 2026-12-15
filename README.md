@@ -12,7 +12,7 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 |---|---|
 | `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
 | `crates/waypilot-perception` | XDG ScreenCast and PipeWire via GStreamer, on-demand `grim` regions and validated RGB frames |
-| `crates/waypilot-grounding` | Cancellable tiled Tesseract OCR, ephemeral cache and control matching |
+| `crates/waypilot-grounding` | Read-only AT-SPI2 control discovery, tiled Tesseract OCR, ephemeral cache and label matching |
 | `crates/waypilot-runtime` | Headless scan orchestration, cancellation, shield transitions and result delivery for the HUD |
 | `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
 | `crates/waypilot-ui` | GTK4 + `gtk4-layer-shell` compact floating assistant bar + separate click-through annotation overlay canvas dynamically themed from Omarchy |
@@ -52,6 +52,18 @@ While sharing, **Scan UI** or a typed query inspects the latest frame locally. U
 Closing a Hyprland window invalidates the last shared frame and any pending OCR. Since the portal doesn't identify the window by address, Waypilot waits up to one second for fresh video. If none arrives it closes the session. This can also stop a stalled or unusually slow stream when an unrelated window closes.
 
 Choose **Stop sharing** or press `Esc` to revoke the session. After cancellation, failure or revocation, share again or choose **Use region mode** explicitly. The CLI `inspect` command still uses `grim`.
+
+## Inspect controls without a screenshot
+
+Build with `cargo build -p waypilot-cli`, then run the following and focus a non-sensitive test application before the delay expires:
+
+```bash
+sleep 3; target/debug/waypilot inspect --accessibility-only --query Settings --json
+```
+
+`--accessibility-only` never starts `grim` or Tesseract. The JSON includes `snapshot.accessibility` (status, control count and elapsed time) and a `semantic` object on accessible controls. It can include private labels and descriptions; review before sharing. The inspector requires a unique top-level window with the same process ID and title, ignores password subtrees, and never calls text-content, value or action methods.
+
+Region scans and the default `inspect` command combine accessibility information with OCR. Matching labels with overlapping bounds use the widget bounds and set `semantic.ocr_confirmed`. Without a usable tree, OCR still works. Pass `--ocr-only` to skip AT-SPI2. Portal streams, local screenshots and demos never query the desktop accessibility tree.
 
 ## Searching for text
 

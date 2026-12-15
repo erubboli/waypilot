@@ -25,6 +25,7 @@ optdepends=(
   'ollama: Offline local vision and text inference'
 )
 makedepends=('cargo' 'pkgconf')
+checkdepends=('dbus')
 source=()
 sha256sums=()
 
