@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+waypilot-perception = { path = "../waypilot-perception" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

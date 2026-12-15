@@ -1,4 +1,8 @@
-use super::GroundingError;
+#[derive(Debug)]
+pub enum WorkerError {
+    Cancelled,
+    Io(std::io::Error),
+}
 use std::io::{self, Read, Write};
 use std::process::{Command, Output, Stdio};
 use std::sync::{
@@ -17,24 +21,19 @@ impl Cancellation {
         self.0.store(true, Ordering::Release);
     }
 
-    pub fn check(&self) -> Result<(), GroundingError> {
+    pub fn check(&self) -> Result<(), WorkerError> {
         if self.0.load(Ordering::Acquire) {
-            Err(GroundingError::Cancelled)
+            Err(WorkerError::Cancelled)
         } else {
             Ok(())
         }
     }
 
-    pub(super) fn run(
-        &self,
-        command: &mut Command,
-        input: Option<&[u8]>,
-        failure: fn(String) -> GroundingError,
-    ) -> Result<Output, GroundingError> {
+    pub fn run(&self, command: &mut Command, input: Option<&[u8]>) -> Result<Output, WorkerError> {
         self.check()?;
         let result = self.communicate(command, input);
         self.check()?;
-        result.map_err(|err| failure(err.to_string()))
+        result.map_err(WorkerError::Io)
     }
 
     fn communicate(&self, command: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
@@ -101,12 +100,8 @@ mod tests {
         let token = Cancellation::default();
         token.cancel();
         assert!(matches!(
-            token.run(
-                &mut Command::new("nonexistent"),
-                None,
-                GroundingError::CaptureFailed
-            ),
-            Err(GroundingError::Cancelled)
+            token.run(&mut Command::new("nonexistent"), None),
+            Err(WorkerError::Cancelled)
         ));
     }
 
@@ -115,18 +110,14 @@ mod tests {
         let token = Cancellation::default();
         let worker = token.clone();
         let handle = thread::spawn(move || {
-            worker.run(
-                Command::new("sleep").arg("5"),
-                Some(&vec![0; 2_000_000]),
-                GroundingError::OcrFailed,
-            )
+            worker.run(Command::new("sleep").arg("5"), Some(&vec![0; 2_000_000]))
         });
         thread::sleep(Duration::from_millis(50));
         let start = std::time::Instant::now();
         token.cancel();
         assert!(matches!(
             handle.join().unwrap(),
-            Err(GroundingError::Cancelled)
+            Err(WorkerError::Cancelled)
         ));
         assert!(start.elapsed() < Duration::from_secs(1));
     }
@@ -135,11 +126,7 @@ mod tests {
     fn drains_large_pipes() {
         let bytes = vec![42; 2_000_000];
         let output = Cancellation::default()
-            .run(
-                &mut Command::new("cat"),
-                Some(&bytes),
-                GroundingError::OcrFailed,
-            )
+            .run(&mut Command::new("cat"), Some(&bytes))
             .unwrap();
         assert_eq!(output.stdout, bytes);
     }
