@@ -62,6 +62,9 @@ fn exercise_window(close_source: bool) {
     );
     let socket = dir.join("pipewire-0");
     until(|| socket.exists().then_some(()));
+    // Center the same phrase on a vertical OCR tile seam in the wider fixture.
+    let width = if close_source { 640 } else { 1024 };
+    let caps = format!("video/x-raw,format=BGRx,width={width},height=360,framerate=5/1");
     let source = Process(
         private(dir, "gst-launch-1.0")
             .args([
@@ -70,11 +73,11 @@ fn exercise_window(close_source: bool) {
                 "pattern=white",
                 "is-live=true",
                 "!",
-                "video/x-raw,format=BGRx,width=640,height=360,framerate=5/1",
+                &caps,
                 "!",
                 "textoverlay",
-                "text=EXPORT",
-                "font-desc=Sans 44",
+                "text=waypilot for the win",
+                "font-desc=Sans 24",
                 "color=0xff000000",
                 "halignment=center",
                 "valignment=center",
@@ -114,14 +117,29 @@ fn exercise_window(close_source: bool) {
     );
     for warm in [false, true] {
         let frame = until(|| stream.snapshot().ok()).decode().unwrap();
-        assert_eq!(frame.size(), (640, 360));
-        let plan = inspect_shared_frame(frame, "Export", &Cancellation::default()).unwrap();
-        assert!(!plan.steps.is_empty(), "{}", plan.summary);
-        assert!(plan.steps[0].instruction.to_uppercase().contains("EXPORT"));
+        assert_eq!(frame.size(), (width, 360));
+        let plan = inspect_shared_frame(
+            frame,
+            r#"text "waypilot for the win""#,
+            &Cancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.steps.len(), 1, "{}", plan.summary);
+        assert!(plan.summary.contains("1 exact match"));
+        assert!(
+            plan.steps[0]
+                .instruction
+                .to_lowercase()
+                .contains("waypilot for the win")
+        );
         assert!(plan.steps[0].annotations.is_empty());
         if warm {
             assert!(
-                plan.summary.contains("1/1 tiles cached"),
+                plan.summary.contains(if close_source {
+                    "1/1 tiles cached"
+                } else {
+                    "2/2 tiles cached"
+                }),
                 "{}",
                 plan.summary
             );
@@ -141,7 +159,7 @@ fn exercise_window(close_source: bool) {
         stream.verify_source();
         assert!(stream.snapshot().is_err());
         let fresh = until(|| stream.snapshot().ok()).decode().unwrap();
-        assert_eq!(fresh.size(), (640, 360));
+        assert_eq!(fresh.size(), (width, 360));
         drop(stream);
         until(|| finished.try_recv().unwrap()).unwrap();
     }

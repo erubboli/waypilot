@@ -53,6 +53,10 @@ Closing a Hyprland window invalidates the last shared frame and any pending OCR.
 
 Choose **Stop sharing** or press `Esc` to revoke the session. After cancellation, failure or revocation, share again or choose **Use region mode** explicitly. The CLI `inspect` command still uses `grim`.
 
+## Searching for text
+
+Type `text "waypilot for the win"` or simply `"waypilot for the win"` to require the whole phrase. Quoted searches ignore case and extra whitespace, but preserve word order, punctuation and words such as `for` and `the`. The phrase can span neighboring OCR boxes on the same line. `"win"` won't match `Window`. Unquoted queries prefer exact labels and phrases before offering possible keyword matches.
+
 ## Keyboard shortcuts (in-app)
 
 | Key | Action |
