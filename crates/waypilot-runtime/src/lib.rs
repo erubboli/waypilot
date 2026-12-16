@@ -31,13 +31,35 @@ impl From<waypilot_core::worker::WorkerError> for RuntimeError {
     }
 }
 
+pub use waypilot_providers::Request;
+
 type Completion = Result<GuidancePlan, RuntimeError>;
+
+struct Preview {
+    png: Vec<u8>,
+    approve: mpsc::Sender<()>,
+}
+
+fn await_consent(tx: mpsc::Sender<Preview>, png: &[u8]) -> Result<(), RuntimeError> {
+    let (approve, rx) = mpsc::channel();
+    let cancelled = waypilot_providers::ProviderError::Cancelled;
+    tx.send(Preview {
+        png: png.to_vec(),
+        approve,
+    })
+    .map_err(|_| cancelled)?;
+    rx.recv_timeout(std::time::Duration::from_secs(60))
+        .map_err(|_| waypilot_providers::ProviderError::Consent)?;
+    Ok(())
+}
 
 struct Pending {
     generation: u64,
     cancel: Cancellation,
     result: mpsc::Receiver<Completion>,
     model: Option<String>,
+    preview: Option<mpsc::Receiver<Preview>>,
+    approval: Option<mpsc::Sender<()>>,
 }
 
 impl Drop for Pending {
@@ -156,31 +178,55 @@ impl Runtime {
         });
     }
 
+    pub fn take_preview(&mut self) -> Option<Vec<u8>> {
+        let pending = self.pending.as_mut()?;
+        let preview = pending.preview.as_ref()?.try_recv().ok()?;
+        pending.approval = Some(preview.approve);
+        Some(preview.png)
+    }
+
+    pub fn awaiting_approval(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.approval.is_some())
+    }
+
+    pub fn approve_preview(&mut self) {
+        if let Some(tx) = self.pending.as_mut().and_then(|p| p.approval.take()) {
+            let _ = tx.send(());
+        }
+    }
+
     pub fn pending_model(&self) -> Option<&str> {
         self.pending.as_ref()?.model.as_deref()
     }
 
     /// Only a portal-issued inspection ticket can enter the model path. Region
     /// captures, local files and demo fixtures stay in the deterministic path.
-    pub fn ask_ollama(
+    pub fn ask_shared(
         &mut self,
-        model: String,
+        mut provider: Request,
         question: String,
         sample: waypilot_perception::pipewire::WindowSample,
     ) {
-        let name = model.clone();
+        let name = provider.label();
+        let (tx, rx) = mpsc::channel();
         self.start(move |cancel| {
             cancel.check()?;
             let frame = sample.decode().map_err(GroundingError::from)?;
             let marked = waypilot_grounding::marks::MarkedFrame::observe(&frame, cancel)?;
             drop(frame);
             cancel.check()?;
+            if let Request::Codex(gate) = &mut provider {
+                await_consent(tx, marked.png())?;
+                cancel.check()?;
+                gate.grant_for_session("codex");
+            }
             Ok(waypilot_providers::guide(
-                &model, &question, &marked, cancel,
+                provider, &question, &marked, cancel,
             )?)
         });
         if let Some(pending) = self.pending.as_mut() {
             pending.model = Some(name);
+            pending.preview = Some(rx);
         }
     }
 
@@ -262,6 +308,8 @@ impl Runtime {
             cancel: cancel.clone(),
             result,
             model: None,
+            preview: None,
+            approval: None,
         });
         thread::spawn(move || {
             if cancel.check().is_ok() {

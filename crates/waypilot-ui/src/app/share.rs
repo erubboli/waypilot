@@ -78,9 +78,25 @@ impl UiState {
             Share::Active(..) => ("Sharing · Stop sharing", true),
             Share::Closing => ("Closing…", false),
         };
-        let ask = self.ollama_model.is_some() && matches!(self.share, Share::Active(..));
-        self.locate_btn
-            .set_label(if ask { "Ask Ollama ↵" } else { "Locate ↵" });
+        let active = matches!(self.share, Share::Active(..));
+        let ask = (self.codex || self.ollama_model.is_some()) && active;
+        let preview = active && self.codex && self.session.awaiting_approval();
+        self.cloud_consent.set_visible(preview);
+        self.cloud_preview.set_visible(preview);
+        self.cloud_consent.set_sensitive(!blocked);
+        self.entry
+            .set_editable(!self.codex || self.session.pending_model().is_none());
+        if !preview {
+            self.cloud_preview
+                .set_paintable(None::<&gtk4::gdk::Texture>);
+        }
+        self.locate_btn.set_label(if active && self.codex {
+            "Preview ↵"
+        } else if ask {
+            "Ask Ollama ↵"
+        } else {
+            "Locate ↵"
+        });
         self.entry.set_placeholder_text(Some(if ask {
             "Ask about the shared window…"
         } else {
@@ -96,17 +112,25 @@ impl UiState {
     }
 
     pub(super) fn submit_prompt(&mut self, query: &str) {
-        if self.ollama_model.is_none() || !matches!(self.share, Share::Active(..)) {
+        if (!self.codex && self.ollama_model.is_none()) || !matches!(self.share, Share::Active(..))
+        {
             return self.execute_grounded_query(query);
         }
         if self.context_stale || query.trim().is_empty() {
             return;
         }
         self.check_shield();
-        if let (Some(model), Share::Active(_, stream)) = (&self.ollama_model, &self.share) {
+        if let Share::Active(_, stream) = &self.share {
+            let provider = if self.codex {
+                waypilot_runtime::Request::Codex(Default::default())
+            } else if let Some(model) = &self.ollama_model {
+                waypilot_runtime::Request::Ollama(model.clone())
+            } else {
+                return;
+            };
             self.status_notice = None;
             match stream.snapshot() {
-                Ok(sample) => self.session.ask_ollama(model.clone(), query.into(), sample),
+                Ok(sample) => self.session.ask_shared(provider, query.into(), sample),
                 Err(err) => self.status_notice = Some(err.to_string()),
             }
         }

@@ -1,4 +1,6 @@
 //! Streaming, guidance-only inference. No tools or desktop action interface.
+mod codex;
+pub use codex::check_codex;
 mod ollama;
 pub use ollama::Ollama;
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,16 @@ mod tests;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderError {
+    #[error("Install the Codex CLI and ensure codex is on PATH.")]
+    NoCodex,
+    #[error("Run codex login and choose Sign in with ChatGPT. API key login is not supported.")]
+    Login,
+    #[error("Approve sending this question, frame and labels to OpenAI first.")]
+    Consent,
+    #[error("Could not prepare a private workspace in /dev/shm.")]
+    Workspace,
+    #[error("Codex request failed. Check CLI version, connection and ChatGPT plan limits.")]
+    CodexFailed,
     #[error("Ollama is offline. Start the local server on 127.0.0.1:11434.")]
     Offline,
     #[error("Install the selected model locally first. Run waypilot providers list.")]
@@ -94,7 +106,7 @@ impl Advice {
         Ok(plan)
     }
 
-    fn resolve(self, frame: &MarkedFrame, model: &str) -> GuidancePlan {
+    fn resolve(self, frame: &MarkedFrame, provider: &Request) -> GuidancePlan {
         let (w, h) = frame.size();
         let steps = self
             .steps
@@ -132,8 +144,11 @@ impl Advice {
             })
             .collect();
         GuidancePlan {
-            summary: format!("Ollama · {model} — {}", self.summary),
-            provider_label: format!("local/ollama/{model}"),
+            summary: format!("{} — {}", provider.label(), self.summary),
+            provider_label: match provider {
+                Request::Ollama(model) => format!("local/ollama/{model}"),
+                Request::Codex(_) => "cloud/openai/codex".into(),
+            },
             steps,
         }
     }
@@ -162,8 +177,21 @@ fn run<T>(
     })
 }
 
+pub enum Request {
+    Ollama(String),
+    Codex(waypilot_core::policy::CloudConsentGate),
+}
+impl Request {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Ollama(model) => format!("Local Ollama · {model}"),
+            Self::Codex(_) => "Cloud · ChatGPT via Codex".into(),
+        }
+    }
+}
+
 pub fn guide(
-    model: &str,
+    provider: Request,
     question: &str,
     frame: &MarkedFrame,
     cancel: &Cancellation,
@@ -173,9 +201,18 @@ pub fn guide(
         png: frame.png(),
         elements: frame.elements(),
     };
-    let api = Ollama::default();
     // Partial JSON must never become visible guidance before validation.
-    let advice = run(cancel, api.infer(model, input, &mut |_| {}))?;
+    let advice = match &provider {
+        Request::Ollama(model) => run(cancel, Ollama::default().infer(model, input, &mut |_| {})),
+        Request::Codex(consent) => run(
+            cancel,
+            codex::Codex {
+                consent,
+                executable: std::path::Path::new("codex"),
+            }
+            .infer("", input, &mut |_| {}),
+        ),
+    }?;
     cancel.check().map_err(|_| ProviderError::Cancelled)?;
-    Ok(advice.resolve(frame, model))
+    Ok(advice.resolve(frame, &provider))
 }

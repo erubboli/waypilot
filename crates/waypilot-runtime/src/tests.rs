@@ -103,6 +103,36 @@ fn pending(runtime: &mut Runtime) -> Cancellation {
 }
 
 #[test]
+fn approval_is_bound_to_one_preview_and_revoked_on_stop() {
+    let mut runtime = Runtime::default();
+    for approve in [false, true] {
+        let (tx, rx) = mpsc::channel();
+        pending(&mut runtime);
+        runtime.pending.as_mut().unwrap().preview = Some(rx);
+        runtime.approve_preview(); // No pre-authorization before a preview exists.
+        let worker = thread::spawn(move || await_consent(tx, b"marked"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(bytes) = runtime.take_preview() {
+                assert_eq!(bytes, b"marked");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(runtime.awaiting_approval());
+        assert!(!worker.is_finished());
+        if approve {
+            runtime.approve_preview();
+        } else {
+            runtime.emergency_stop();
+        }
+        assert!(!runtime.awaiting_approval());
+        assert_eq!(worker.join().unwrap().is_ok(), approve);
+    }
+}
+
+#[test]
 fn stop_discards_results_and_invalidates_workers() {
     let mut runtime = Runtime::default();
     let token = pending(&mut runtime);

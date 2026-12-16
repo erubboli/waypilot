@@ -26,6 +26,7 @@ use crate::overlay::AnnotationOverlay;
 pub struct GuiLaunchOptions {
     pub force_demo: bool,
     pub ollama_model: Option<String>,
+    pub codex: bool,
     pub auto_start_demo_overlay: bool,
 }
 
@@ -63,6 +64,9 @@ struct UiState {
     session: Runtime,
     share: Share,
     share_btn: gtk4::Button,
+    codex: bool,
+    cloud_consent: gtk4::Button,
+    cloud_preview: gtk4::Picture,
     ollama_model: Option<String>,
     locate_btn: gtk4::Button,
     entry: gtk4::Entry,
@@ -374,7 +378,7 @@ impl UiState {
                 self.status_dot.add_css_class("wp-dot-idle");
                 self.phase_chip
                     .set_text(if self.session.pending_model().is_some() {
-                        "OLLAMA"
+                        if self.codex { "CLOUD" } else { "OLLAMA" }
                     } else {
                         "SCANNING"
                     });
@@ -431,7 +435,11 @@ impl UiState {
             }
             SessionPhase::Sharing => {
                 show_drawer = true;
-                if let Some(model) = &self.ollama_model {
+                if self.codex {
+                    self.guidance_summary
+                        .set_text("Sharing one window · ChatGPT via Codex (cloud)");
+                    self.step_detail_label.set_text(self.status_notice.as_deref().unwrap_or("Type a question and press Preview. Nothing is sent until you approve. Scan UI stays local."));
+                } else if let Some(model) = &self.ollama_model {
                     self.guidance_summary
                         .set_text(&format!("Sharing one window · Local Ollama · {model}"));
                     self.step_detail_label.set_text(self.status_notice.as_deref().unwrap_or("Ask sends the current shared frame and labels to local Ollama. Scan UI uses OCR only."));
@@ -459,9 +467,12 @@ impl UiState {
             }
             SessionPhase::Thinking => {
                 show_drawer = true;
-                if let Some(model) = self.session.pending_model() {
+                if self.session.awaiting_approval() {
                     self.guidance_summary
-                        .set_text(&format!("Local Ollama · {model}"));
+                        .set_text("CLOUD · OpenAI · Codex default model");
+                    self.step_detail_label.set_text("Review the marked frame before sending. Esc cancels and stops sharing. Preview expires in 60 seconds.");
+                } else if let Some(model) = self.session.pending_model() {
+                    self.guidance_summary.set_text(model);
                     self.step_detail_label.set_text(
                         "Analyzing the shared frame… Esc cancels the request and stops sharing.",
                     );
@@ -747,6 +758,16 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
 
     shell.append(&top_row);
     shell.append(&prompt_bar);
+    let cloud_preview = gtk4::Picture::builder()
+        .height_request(160)
+        .can_shrink(true)
+        .visible(false)
+        .build();
+    shell.append(&cloud_preview);
+    let cloud_consent =
+        gtk4::Button::with_label("Send this frame, labels and question to OpenAI once");
+    cloud_consent.set_visible(false);
+    shell.append(&cloud_consent);
     shell.append(&drawer_revealer_box);
     shell.append(&screenshot_box);
     shell.append(&shortcuts_box);
@@ -757,6 +778,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         share: Share::default(),
         share_btn: share_btn.clone(),
         ollama_model: options.ollama_model.clone(),
+        codex: options.codex,
+        cloud_consent: cloud_consent.clone(),
+        cloud_preview,
         locate_btn: locate_btn.clone(),
         entry: entry.clone(),
         shield: SensitiveShield::default(),
@@ -796,6 +820,15 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     });
     let st = Rc::clone(&state);
     share_btn.connect_clicked(move |_| UiState::toggle_share(&st));
+    let st = Rc::clone(&state);
+    cloud_consent.connect_clicked(move |_| {
+        let mut s = st.borrow_mut();
+        s.check_shield();
+        if !s.context_stale && matches!(s.share, Share::Active(..)) {
+            s.session.approve_preview();
+        }
+        s.sync_widgets();
+    });
 
     if options.auto_start_demo_overlay {
         let st = Rc::clone(&state);
@@ -957,6 +990,16 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         let st = Rc::clone(&state);
         glib::timeout_add_local(Duration::from_millis(25), move || {
             let mut s = st.borrow_mut();
+            if let Some(png) = s.session.take_preview() {
+                match gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(png)) {
+                    Ok(texture) => s.cloud_preview.set_paintable(Some(&texture)),
+                    Err(_) => {
+                        s.session.clear_annotations();
+                        s.status_notice = Some("Cannot display preview. Nothing sent.".into());
+                    }
+                }
+                s.sync_widgets();
+            }
             if let Some(result) = s.session.poll() {
                 s.status_notice = result.err().map(|err| format!("Inspection error: {err}"));
                 s.sync_widgets();

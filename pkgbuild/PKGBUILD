@@ -23,6 +23,7 @@ optdepends=(
   'tesseract: Local OCR visual grounding'
   'tesseract-data-eng: English data for local OCR'
   'ollama: Local vision guidance while sharing a window'
+  'codex: Optional ChatGPT cloud guidance for approved window snapshots'
 )
 makedepends=('cargo' 'pkgconf')
 checkdepends=('dbus')
