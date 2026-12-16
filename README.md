@@ -149,6 +149,14 @@ The first version supports a limited set of English names for navigation and dis
 
 Waypilot checks the requested checkbox state again before dispatch and reads it back afterward. A button press can open another window or leave no observable change. If the result is unconfirmed, check the app and use **Continue**. Waypilot does not repeat an uncertain press. Cloud consent and Continuous mode never grant control permission.
 
+## Fill an empty search field
+
+In Manual mode, use a native Wayland app with an empty, visible **Find**, **Search** or **Filter** field. Try `Enter "café" in the Find field without submitting it.` Choose **Review text entry**, check the highlighted app and field, edit the proposed text if needed, then choose **Insert text once**. If the question contains exactly one supported double-quoted literal, Waypilot prefills the card from your question. Otherwise the card starts empty. The model can suggest a field but cannot supply the text.
+
+The field must have a unique matching accessible name, a single-line editable role and a zero character count. The card accepts up to 128 non-sensitive characters. Waypilot inserts once via AT-SPI without using the clipboard or pressing Enter, then checks the character count, not the contents. It does not clear or replace existing text. Password fields, known terminal applications, web documents, multiline editors and unverified targets are unsupported.
+
+Text typed only in the approval card is not included in the provider request. **The original question and later screenshots may contain the text**, and some applications search as soon as text changes. Do not use this for secrets or personal data.
+
 ## Inspect controls without a screenshot
 
 Build with `cargo build -p waypilot-cli`, then run the following and focus a non-sensitive test application before the delay expires:

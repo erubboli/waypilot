@@ -4,7 +4,9 @@ use super::{
     Connection, LogicalRect, MAX_DEPTH, MAX_NODES, MonitorInfo, ObjectRefExt, ObjectRefOwned, Role,
     State, WindowInfo, connect, extents, menus, project, resolve, visible,
 };
+mod entry;
 use crate::Cancellation;
+pub use entry::valid_input;
 use std::{
     collections::{HashSet, VecDeque},
     time::{Duration, Instant},
@@ -16,6 +18,7 @@ pub enum Outcome {
     Menu(menus::Outcome),
     Checked(bool),
     ButtonChanged,
+    Inserted(i32),
     Stopped,
     Unverified,
 }
@@ -60,6 +63,10 @@ pub fn allowed_control(label: &str, proposal: &Proposal) -> bool {
                 | "case sensitive"
                 | "whole words only"
         ),
+        Proposal::Fill => matches!(
+            name.as_str(),
+            "find" | "filter" | "search" | "find text" | "search text" | "filter text"
+        ),
         Proposal::Menus(_) => false,
     }
 }
@@ -69,7 +76,8 @@ struct Match {
     root: ObjectRefOwned,
     node: ObjectRefOwned,
     bounds: LogicalRect,
-    action: String,
+    action: Option<String>,
+    role: Role,
 }
 
 struct Single {
@@ -96,6 +104,7 @@ async fn locate(
     proposal: &Proposal,
 ) -> Option<Match> {
     if !allowed_control(label, proposal)
+        || (matches!(proposal, Proposal::Fill) && !entry::permitted_app(&win.app_id))
         || win.xwayland
         || win.pid.is_none_or(|p| p <= 0)
         || win.address.is_empty()
@@ -158,6 +167,8 @@ async fn locate(
                 | Role::ToggleButton
                 | Role::RadioButton
                 | Role::PushButtonMenu
+                | Role::Entry
+                | Role::Text
         ) || !p.name().await.ok()?.trim().eq_ignore_ascii_case(label)
         {
             continue;
@@ -189,19 +200,28 @@ async fn locate(
     {
         return None;
     }
-    let (_, action) = menus::single_action(bus, &node).await?;
-    match proposal {
-        Proposal::Press
-            if role == Role::Button
-                && matches!(action.as_str(), "click" | "press" | "activate") => {}
-        Proposal::SetChecked(desired)
-            if role == Role::CheckBox
-                && states.contains(State::Checked) != *desired
-                && matches!(action.as_str(), "click" | "toggle" | "press") => {}
-        _ => return None,
-    }
+    let action = if matches!(proposal, Proposal::Fill) {
+        if !entry::editable(role, states) || !entry::empty(bus, &node).await {
+            return None;
+        }
+        None
+    } else {
+        let (_, action) = menus::single_action(bus, &node).await?;
+        match proposal {
+            Proposal::Press
+                if role == Role::Button
+                    && matches!(action.as_str(), "click" | "press" | "activate") => {}
+            Proposal::SetChecked(desired)
+                if role == Role::CheckBox
+                    && states.contains(State::Checked) != *desired
+                    && matches!(action.as_str(), "click" | "toggle" | "press") => {}
+            _ => return None,
+        }
+        Some(action)
+    };
     let bounds = project(extents(bus, &node).await?, win, mon, None)?;
     Some(Match {
+        role,
         root,
         node,
         bounds,
@@ -267,6 +287,21 @@ impl Review {
         }
     }
     pub fn execute(self, cancel: &Cancellation, focused: impl Fn() -> bool) -> Outcome {
+        self.dispatch(None, cancel, focused)
+    }
+    pub fn insert(self, value: &str, cancel: &Cancellation, focused: impl Fn() -> bool) -> Outcome {
+        if !valid_input(value) || !matches!(&self.0,Ticket::Single(s) if s.proposal==Proposal::Fill)
+        {
+            return Outcome::Stopped;
+        }
+        self.dispatch(Some(value), cancel, focused)
+    }
+    fn dispatch(
+        self,
+        value: Option<&str>,
+        cancel: &Cancellation,
+        focused: impl Fn() -> bool,
+    ) -> Outcome {
         match self.0 {
             Ticket::Menu(m) => Outcome::Menu(m.execute(cancel, focused)),
             Ticket::Single(s) => async_io::block_on(async {
@@ -277,7 +312,12 @@ impl Review {
                         && cancel.check().is_ok()
                         && started.elapsed() < Duration::from_secs(3)
                 };
-                let task = s.run(&guard);
+                let task = async {
+                    match value {
+                        Some(text) => s.fill(text, &guard).await,
+                        None => s.run(&guard).await,
+                    }
+                };
                 match futures_util::future::select(
                     std::pin::pin!(task),
                     async_io::Timer::after(Duration::from_secs(3)),
@@ -300,19 +340,25 @@ impl Review {
 }
 
 impl Single {
+    async fn still_matches(&self) -> bool {
+        locate(&self.bus, &self.win, &self.mon, &self.label, &self.proposal)
+            .await
+            .as_ref()
+            == Some(&self.verified)
+    }
     async fn run(&self, guard: &impl Fn() -> bool) -> Outcome {
-        if self.created.elapsed() >= Duration::from_secs(20) || !guard() {
+        if self.verified.action.is_none()
+            || self.created.elapsed() >= Duration::from_secs(20)
+            || !guard()
+        {
             return Outcome::Stopped;
         }
         let Some((action, name)) = menus::single_action(&self.bus, &self.verified.node).await
         else {
             return Outcome::Stopped;
         };
-        if name != self.verified.action
-            || locate(&self.bus, &self.win, &self.mon, &self.label, &self.proposal)
-                .await
-                .as_ref()
-                != Some(&self.verified)
+        if self.verified.action.as_ref() != Some(&name)
+            || !self.still_matches().await
             || !guard()
             || self.created.elapsed() >= Duration::from_secs(20)
         {

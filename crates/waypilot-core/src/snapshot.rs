@@ -53,6 +53,8 @@ pub enum Proposal {
     Menus(Vec<String>),
     Press,
     SetChecked(bool),
+    /// Only the field is proposed. Its value comes from the local approval card.
+    Fill,
 }
 
 #[derive(Clone, PartialEq)]
