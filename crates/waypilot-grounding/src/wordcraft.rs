@@ -5,6 +5,19 @@ use super::{
     run_single_tesseract_tsv, tile_cache,
 };
 use image::{GrayImage, imageops};
+use waypilot_core::context::LogicalRect;
+
+/// The same band is used for local OCR and for compositor overlap checks.
+pub fn wordcraft_ribbon_bounds(window: LogicalRect) -> LogicalRect {
+    let x = window.width.min(320.);
+    let y = window.height.min(30.);
+    LogicalRect::new(
+        window.x + x,
+        window.y + y,
+        window.width.min(1120.) - x,
+        (window.height - y).min(126.),
+    )
+}
 
 /// Keep the changing page and title bar out of the cache key. This is a
 /// search band in logical units, not a source of click coordinates.
@@ -17,10 +30,16 @@ pub(super) fn ribbon(
 ) -> Result<Vec<RawTsvWord>, GroundingError> {
     let scale = f64::from(w) / logical_width;
     let px = |n: f64| (n * scale).round() as usize;
-    let x = px(320.).min(w as usize);
-    let end = px(1120.).min(w as usize);
-    let y = px(30.).min(h as usize);
-    let rows = px(126.).min(h as usize - y);
+    let band = wordcraft_ribbon_bounds(LogicalRect::new(
+        0.,
+        0.,
+        logical_width,
+        f64::from(h) / scale,
+    ));
+    let x = px(band.x).min(w as usize);
+    let end = px(band.x + band.width).min(w as usize);
+    let y = px(band.y).min(h as usize);
+    let rows = px(band.height).min(h as usize - y);
     if end <= x || rows == 0 {
         return Ok(Vec::new());
     }

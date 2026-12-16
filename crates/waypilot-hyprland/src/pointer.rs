@@ -1,4 +1,5 @@
 //! One approved gesture, one native output. Never accepts normalized model boxes.
+mod omarchy;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -30,6 +31,22 @@ pub enum Error {
     Unavailable,
     #[error("Stopped: focus, cursor, label, output or surface changed. Locate the control again.")]
     Changed,
+    #[error(
+        "A window or overlay may cover the target or readout. Uncover the app and locate the control again."
+    )]
+    Covered,
+    #[error(
+        "Cannot verify the Omarchy bar’s input area. Finish any bar drag and locate the control again."
+    )]
+    Bar,
+    #[error(
+        "Cannot confirm the notification area is empty. Wait for notifications to clear, then locate the control again."
+    )]
+    Notifications,
+    #[error("The focused window changed or Hyprland did not confirm focus within 2 ms.")]
+    Focus,
+    #[error("The cursor moved or the compositor did not position it on the target.")]
+    Cursor,
     #[error("The compositor did not confirm delivery. Check the window; no retry was sent.")]
     Unconfirmed,
 }
@@ -140,14 +157,15 @@ pub struct TaskStep {
     pub deadline: Instant,
     pub evidence: [LogicalRect; 2],
 }
-fn unobstructed(
+fn check_surfaces(
     layers: &str,
     clients: &str,
     mon: &MonitorInfo,
     win: &WindowInfo,
     at: &Cursor,
     evidence: &[LogicalRect],
-) -> Option<bool> {
+    reserved: &serde_json::Value,
+) -> Result<(), Error> {
     let obstructs = |area: LogicalRect| {
         area.contains(at.x, at.y)
             || evidence.iter().any(|rect| {
@@ -157,18 +175,16 @@ fn unobstructed(
                     && area.y + area.height > rect.y
             })
     };
-    let all: serde_json::Value = serde_json::from_str(layers).ok()?;
-    let levels = &all.get(&mon.name)?["levels"];
-    for level in ["2", "3"] {
-        for layer in levels.get(level)?.as_array()? {
-            let l: Layer = serde_json::from_value(layer.clone()).ok()?;
-            if obstructs(LogicalRect::new(l.x, l.y, l.w, l.h)) {
-                return Some(false);
-            }
-        }
-    }
+    let all: serde_json::Value = serde_json::from_str(layers).map_err(|_| Error::Covered)?;
+    omarchy::check_layers(
+        &all[&mon.name]["levels"],
+        mon,
+        reserved,
+        obstructs,
+        omarchy::probe,
+    )?;
     let mut seen = false;
-    for client in serde_json::from_str::<Vec<Client>>(clients).ok()? {
+    for client in serde_json::from_str::<Vec<Client>>(clients).map_err(|_| Error::Covered)? {
         if client.hidden
             || !client.mapped
             || (client.workspace.id != win.workspace.id && !client.pinned)
@@ -186,12 +202,12 @@ fn unobstructed(
                     .iter()
                     .any(|r| r.x < x || r.y < y || r.x + r.width > x + w || r.y + r.height > y + h)
             {
-                return Some(false);
+                return Err(Error::Covered);
             }
             seen = true;
         }
     }
-    Some(seen)
+    if seen { Ok(()) } else { Err(Error::Covered) }
 }
 
 struct Guard<'a> {
@@ -264,19 +280,20 @@ impl Guard<'_> {
                 .map_err(|_| Error::Changed)?
                 .as_slice()
                 != std::slice::from_ref(self.mon)
-            || unobstructed(
-                &layers,
-                &self.read("j/clients")?,
-                self.mon,
-                self.win,
-                &self.at,
-                self.evidence,
-            ) != Some(true)
         {
             return Err(Error::Changed);
         }
+        check_surfaces(
+            &layers,
+            &self.read("j/clients")?,
+            self.mon,
+            self.win,
+            &self.at,
+            self.evidence,
+            &raw[0]["reserved"],
+        )?;
         if !self.still(origin, moved) {
-            return Err(Error::Changed);
+            return Err(Error::Cursor);
         }
         // Never use query_live_desktop_context's first-window fallback here.
         let focus_start = Instant::now();
@@ -287,7 +304,7 @@ impl Guard<'_> {
             || self.cancel.check().is_err()
             || Instant::now() >= self.deadline
         {
-            return Err(Error::Changed);
+            return Err(Error::Focus);
         }
         Ok(hud)
     }
@@ -342,7 +359,7 @@ pub fn dispatch(
             y: f64::from(mon.y) + y.round(),
         };
         if !origin.near(&expected, 1.5) {
-            return Err(Error::Changed);
+            return Err(Error::Cursor);
         }
     }
     std::thread::sleep(Duration::from_millis(70));

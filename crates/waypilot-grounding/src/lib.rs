@@ -12,6 +12,7 @@ pub use waypilot_core::worker::Cancellation;
 use waypilot_core::worker::WorkerError;
 use waypilot_perception::{CaptureBackend, CaptureError, CaptureSession, GrimRegion};
 pub use waypilot_perception::{capture_window_ppm_ephemeral, parse_ppm_p6};
+pub use wordcraft::wordcraft_ribbon_bounds;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

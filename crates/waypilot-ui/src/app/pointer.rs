@@ -231,40 +231,44 @@ impl UiState {
             self.ollama_model.is_none().then_some(self.codex),
             suggestion,
         );
-        panel.clear();
         if panel.enabled && xwayland {
             panel.note.set_text("XWayland · highlighting only. Relaunch the app in native Wayland mode for pointer actions.");
         }
         if !panel.enabled || !matches!(self.share, Share::Region) || self.context_stale {
+            panel.clear();
             return;
         }
         let query = self.entry.text();
         let blocked = self.session.zoom_blocker(&self.context, query.as_str());
-        if let Some(reason) = blocked {
-            panel.block_zoom(reason);
-        }
-        if !allowed {
-            return;
-        }
-        let Some(review) = self.session.pointer_review(&self.context, query.as_str()) else {
+        let review = self
+            .session
+            .pointer_review(&self.context, query.as_str())
+            .filter(|r| allowed && matches!(cues,[cue] if cue.target_bounds==r.bounds()));
+        let Some(review) = review else {
+            if let Some(reason) = blocked {
+                panel.block_zoom(reason);
+            } else {
+                panel.clear();
+            }
             return;
         };
-        let [cue] = cues else {
-            return;
-        };
-        if cue.target_bounds != review.bounds() {
-            return;
-        }
         let monitor = &self.context.monitors[0];
         if !self.overlay.pin_to_monitor(&monitor.name) {
             if review.is_view_tab() {
                 panel.block_zoom("Cannot place the highlight on this monitor. Locate View again.");
+            } else {
+                panel.clear();
             }
             return;
         }
         self.dock.avoid_control(monitor, review.bounds());
-        cue.kind = AnnotationKind::ActionPreview;
-        panel.show(review, blocked);
+        cues[0].kind = AnnotationKind::ActionPreview;
+        // Periodic refreshes must not unmap the pressed button between a
+        // pointer-down and its release. A changed ticket still replaces it.
+        if panel.review.as_ref() != Some(&review) {
+            panel.clear();
+            panel.show(review, blocked);
+        }
     }
     pub(super) fn connect_pointer(state: &Rc<RefCell<Self>>) {
         let s = state.borrow();

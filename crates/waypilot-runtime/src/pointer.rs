@@ -48,7 +48,9 @@ impl PointerReview {
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
         let area = self.target.window.bounds;
         let evidence = [
-            LogicalRect::new(area.x, area.y, area.width, 160.),
+            // Check the actual ribbon search band, not the unrelated title
+            // bar or the desktop panel above the first row of tabs.
+            waypilot_grounding::wordcraft_ribbon_bounds(area),
             LogicalRect::new(
                 area.x + area.width - 110.,
                 area.y + area.height - 36.,
@@ -58,7 +60,10 @@ impl PointerReview {
         ];
         let mut previous = None;
         let mut sent = 0;
+        let mut failure = None;
+        let mut last_step = None;
         let done = ribbon::run(initial, |before, step| {
+            last_step = Some(step);
             let bounds = before.bounds(step)?;
             let mut next = None;
             let result = pointer::dispatch(
@@ -95,8 +100,13 @@ impl PointerReview {
                     }
                 },
             );
-            if !matches!(result, Ok(Some(true))) {
-                return None;
+            match result {
+                Ok(Some(true)) => {}
+                Err(err) => {
+                    failure = Some(err);
+                    return None;
+                }
+                _ => return None,
             }
             sent += 1;
             previous = Some(bounds);
@@ -105,8 +115,12 @@ impl PointerReview {
         cancel.check()?;
         let summary = if done {
             format!("Wordcraft · verified 150% zoom after {sent} clicks")
+        } else if let Some(err) = failure {
+            format!("Wordcraft stopped · {err}")
+        } else if last_step == Some(ribbon::Step::View) {
+            "Stopped after View. Could not verify Zoom In and Zoom Out. Maximize Wordcraft, check the percentage and locate View again.".into()
         } else {
-            "Stopped · could not verify the next Wordcraft step. Check zoom; no retry.".into()
+            "Stopped after Zoom In. Could not verify the expected 10-point change. Check the zoom percentage; no retry.".into()
         };
         Ok(GuidancePlan {
             summary,
