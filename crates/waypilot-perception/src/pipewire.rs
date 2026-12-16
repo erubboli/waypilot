@@ -138,36 +138,44 @@ pub struct WindowSample(Shared);
 
 impl WindowSample {
     pub fn decode(self) -> Result<Frame, StreamError> {
-        self.read_latest(Layout::unpack)
+        self.read_latest(Layout::unpack).map(|(frame, _)| frame)
     }
 
     /// Bind the change baseline to the same buffer used for inference, even if
     /// another PipeWire frame arrives during decoding.
-    pub fn observation(self) -> Result<(Frame, LumaGrid), StreamError> {
-        self.read_latest(|layout, data| Ok((layout.unpack(data)?, layout.grid(data)?)))
+    pub fn observation(self) -> Result<(Frame, LumaGrid, FrameStamp), StreamError> {
+        let ((frame, grid), stamp) =
+            self.read_latest(|layout, data| Ok((layout.unpack(data)?, layout.grid(data)?)))?;
+        Ok((frame, grid, stamp))
     }
 
     /// Sample directly from the mapped buffer without allocating a full RGB frame.
     pub fn luma_grid(&self) -> Result<LumaGrid, StreamError> {
-        self.read_latest(Layout::grid)
+        self.read_latest(Layout::grid).map(|(grid, _)| grid)
     }
 
     fn read_latest<T>(
         &self,
         read: impl FnOnce(Layout, &[u8]) -> Result<T, StreamError>,
-    ) -> Result<T, StreamError> {
-        let sample = match &*self.0.lock().map_err(|_| StreamError::Disconnected)? {
-            Slot::Latest(sample) => sample.clone(),
+    ) -> Result<(T, FrameStamp), StreamError> {
+        let (sample, stamp) = match &*self.0.lock().map_err(|_| StreamError::Disconnected)? {
+            Slot::Latest(sample, number, at) => (
+                sample.clone(),
+                FrameStamp {
+                    number: *number,
+                    age: at.elapsed(),
+                },
+            ),
             _ => return Err(StreamError::Disconnected),
         };
         let frame = Self::decode_sample(&sample, read)?;
         if !matches!(
             *self.0.lock().map_err(|_| StreamError::Disconnected)?,
-            Slot::Latest(_)
+            Slot::Latest(..)
         ) {
             return Err(StreamError::Disconnected);
         }
-        Ok(frame)
+        Ok((frame, stamp))
     }
 
     fn decode_sample<T>(
@@ -210,10 +218,17 @@ impl WindowSample {
     }
 }
 
+/// Local delivery order and age at the moment the sample was selected.
+#[derive(Clone, Copy, Default)]
+pub struct FrameStamp {
+    pub number: u64,
+    pub age: Duration,
+}
+
 enum Slot {
     Waiting,
     Checking(Instant),
-    Latest(gst::Sample),
+    Latest(gst::Sample, u64, Instant),
     Revoked,
 }
 type Shared = Arc<Mutex<Slot>>;
@@ -234,6 +249,9 @@ impl WindowStream {
                 .property("fd", fd.as_raw_fd())
                 .property("path", node.to_string())
                 .property("client-name", "Waypilot")
+                // The latest sample can live across an entire user interaction.
+                // Copy on receipt so the producer can reuse its pool buffer.
+                .property("use-bufferpool", false)
                 .build()
                 .map_err(|_| StreamError::MissingPlugin)?;
             Ok((source, Some(fd)))
@@ -273,7 +291,7 @@ impl WindowStream {
     pub fn snapshot(&self) -> Result<WindowSample, StreamError> {
         match &*self.slot.lock().map_err(|_| StreamError::Disconnected)? {
             Slot::Waiting | Slot::Checking(_) => Err(StreamError::Waiting),
-            Slot::Latest(_) => Ok(WindowSample(self.slot.clone())),
+            Slot::Latest(..) => Ok(WindowSample(self.slot.clone())),
             Slot::Revoked => Err(StreamError::Disconnected),
         }
     }
@@ -319,7 +337,7 @@ fn run(source: gst::Element, slot: &Shared) -> Result<(), StreamError> {
         .set_state(gst::State::Playing)
         .map_err(|_| Disconnected)
         .and_then(|_| pump(&sink, &bus, slot));
-    // Release the retained pool buffer before waiting for pipeline teardown.
+    // Release the latest sample before waiting for pipeline teardown.
     if let Ok(mut state) = slot.lock() {
         *state = Slot::Revoked;
     }
@@ -332,6 +350,7 @@ fn run(source: gst::Element, slot: &Shared) -> Result<(), StreamError> {
 fn pump(sink: &AppSink, bus: &gst::Bus, slot: &Shared) -> Result<(), StreamError> {
     use StreamError::Disconnected;
     let start = Instant::now();
+    let mut number = 0;
     loop {
         if bus
             .pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos])
@@ -354,7 +373,8 @@ fn pump(sink: &AppSink, bus: &gst::Bus, slot: &Shared) -> Result<(), StreamError
             _ => {}
         }
         if let Some(sample) = sample {
-            *state = Slot::Latest(sample);
+            number += 1;
+            *state = Slot::Latest(sample, number, Instant::now());
         }
     }
 }

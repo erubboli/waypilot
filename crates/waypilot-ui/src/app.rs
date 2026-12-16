@@ -70,6 +70,7 @@ struct UiState {
     share_btn: gtk4::Button,
     codex: bool,
     cloud_consent: gtk4::Button,
+    retake: gtk4::Button,
     cloud_preview: gtk4::Picture,
     ollama_model: Option<String>,
     locate_btn: gtk4::Button,
@@ -388,6 +389,8 @@ impl UiState {
                     .set_text(if self.session.pending_model().is_some() {
                         if self.session.awaiting_approval() {
                             "REVIEW"
+                        } else if self.session.retaking() {
+                            "RETAKING"
                         } else if self.codex {
                             "CLOUD"
                         } else {
@@ -484,7 +487,15 @@ impl UiState {
                 if self.session.awaiting_approval() {
                     self.guidance_summary
                         .set_text("CLOUD · OpenAI · Codex default model");
-                    self.step_detail_label.set_text("Review the marked frame before sending. Esc cancels and stops sharing. Preview expires in 60 seconds.");
+                    self.step_detail_label.set_text(
+                        self.session
+                            .preview_caption()
+                            .unwrap_or("Review the marked frame before sending."),
+                    );
+                } else if self.session.retaking() {
+                    self.guidance_summary
+                        .set_text("Retaking locally in 3 seconds…");
+                    self.step_detail_label.set_text("Return to the shared app and open the menu now. Nothing is sent until you approve.");
                 } else if let Some(model) = self.session.pending_model() {
                     self.guidance_summary.set_text(model);
                     self.step_detail_label.set_text(
@@ -809,7 +820,16 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     let cloud_consent =
         gtk4::Button::with_label("Send this frame, labels and question to OpenAI once");
     cloud_consent.set_visible(false);
-    body.append(&cloud_consent);
+    let retake = gtk4::Button::with_label("Retake in 3s");
+    retake.set_tooltip_text(Some(
+        "Discard this preview and capture the same shared window again after three seconds",
+    ));
+    retake.set_visible(false);
+    let approval_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    cloud_consent.set_hexpand(true);
+    approval_row.append(&retake);
+    approval_row.append(&cloud_consent);
+    body.append(&approval_row);
     body.append(&drawer_revealer_box);
     body.append(&screenshot_box);
     body.append(&shortcuts_box);
@@ -823,6 +843,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         ollama_model: options.ollama_model.clone(),
         codex: options.codex,
         cloud_consent: cloud_consent.clone(),
+        retake: retake.clone(),
         cloud_preview,
         locate_btn: locate_btn.clone(),
         entry: entry.clone(),
@@ -870,6 +891,13 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     });
     let st = Rc::clone(&state);
     share_btn.connect_clicked(move |_| UiState::toggle_share(&st));
+    let st = Rc::clone(&state);
+    retake.connect_clicked(move |_| {
+        let mut s = st.borrow_mut();
+        if !s.context_stale && s.session.awaiting_approval() {
+            s.ask_window(waypilot_runtime::Prompt::Retake);
+        }
+    });
     let st = Rc::clone(&state);
     cloud_consent.connect_clicked(move |_| {
         let mut s = st.borrow_mut();

@@ -54,8 +54,9 @@ impl UiState {
         if let Share::Active(_, stream) = &self.share {
             stream.verify_source();
             // Cancel pending work; a surviving grant may keep text-only guidance.
+            let interrupted = self.session.watching() || self.session.pending_model().is_some();
             self.session.recheck_shared();
-            self.status_notice = None;
+            self.status_notice = (interrupted && self.session.goal().is_some()).then(||"A window closed. Pending capture cancelled. Press Continue to retry on the shared window.".into());
         }
     }
 
@@ -82,6 +83,8 @@ impl UiState {
         let active = matches!(self.share, Share::Active(..));
         let ask = (self.codex || self.ollama_model.is_some()) && active;
         let preview = active && self.codex && self.session.awaiting_approval();
+        self.retake.set_visible(preview);
+        self.retake.set_sensitive(!blocked);
         self.cloud_consent.set_visible(preview);
         self.cloud_preview.set_visible(preview);
         self.cloud_consent.set_sensitive(!blocked);

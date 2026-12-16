@@ -105,7 +105,9 @@ For example, ask how to export a document. If the first instruction is to open F
 
 The compact strip shows **Watch once** when idle, **Stop watch** while armed, and **Review frame** when the next ChatGPT preview is ready. **SHARING** means the portal is open, not that the watcher is armed. Watch compares a small brightness grid every 350 ms against the last frame the model saw, even if you acted before arming it. It looks for a stable changed area, not proof of a completed step. Watching never approves a cloud request.
 
-**Continue** waits up to about two seconds for a visible change. If the shared view looks unchanged, Waypilot keeps the task and does not resend the old view. A separate dialog or pop-up may be outside the portal stream: share that window explicitly if needed. Very small changes may also be missed. Choose **I’m stuck** to deliberately reassess the same view.
+With ChatGPT, **Continue** opens a local preview even when the change detector sees no difference. Check the frame number and age: the number counts video samples received during this share, not button presses. An unchanged number means no newer sample arrived. A higher number can still show identical content. Waypilot warns about similar views and waits for your approval.
+
+If clicking the HUD closes a menu, choose **Retake in 3s** in the preview, then reopen the menu. This discards the previous approval and replaces the preview without adding a walkthrough step. If a separate dialog never appears in the preview, share that window explicitly. Automatic checks and unreviewed Ollama continuations still require a visible change; choose **I’m stuck** to deliberately reassess the same view.
 
 Waypilot keeps the original goal and up to three recent instructions with feedback in memory for this walkthrough. New requests include only the latest marked frame and label table, never earlier screenshots or target coordinates. Each ChatGPT follow-up needs a new approval. Submitting a new question starts over; editing the goal disables follow-ups until you restore the text or submit it as a new task.
 

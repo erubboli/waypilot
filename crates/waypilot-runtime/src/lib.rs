@@ -12,7 +12,7 @@ use waypilot_grounding::{
     Cancellation, GroundingError, build_grounded_guidance, clear_ephemeral_tile_cache,
     inspect_live_cancellable, inspect_png_cancellable,
 };
-use waypilot_perception::pipewire::LumaGrid;
+use waypilot_perception::pipewire::{FrameStamp, LumaGrid};
 
 #[cfg(test)]
 mod tests;
@@ -47,15 +47,41 @@ pub use waypilot_providers::Request;
 
 type Completion = Result<GuidancePlan, RuntimeError>;
 
+struct PreviewInfo {
+    caption: String,
+    similar: bool,
+}
+impl PreviewInfo {
+    fn new(stamp: FrameStamp, similar: bool) -> Self {
+        let mut caption = format!(
+            "Frame #{} · received {:.1}s before capture.",
+            stamp.number,
+            stamp.age.as_secs_f32()
+        );
+        if similar {
+            caption.push_str(" Looks similar to the previous view. Check before sending, or retake. A separate dialog may need its own share.");
+        } else {
+            caption.push_str(" Review before sending. Preview expires in 60 seconds.");
+        }
+        Self { caption, similar }
+    }
+}
+
 struct Preview {
+    info: PreviewInfo,
     png: Vec<u8>,
     approve: mpsc::Sender<()>,
 }
 
-fn await_consent(tx: mpsc::Sender<Preview>, png: &[u8]) -> Result<(), RuntimeError> {
+fn await_consent(
+    tx: mpsc::Sender<Preview>,
+    png: &[u8],
+    info: PreviewInfo,
+) -> Result<(), RuntimeError> {
     let (approve, rx) = mpsc::channel();
     let cancelled = waypilot_providers::ProviderError::Cancelled;
     tx.send(Preview {
+        info,
         png: png.to_vec(),
         approve,
     })
@@ -73,6 +99,8 @@ struct Pending {
     preview: Option<mpsc::Receiver<Preview>>,
     approval: Option<mpsc::Sender<()>>,
     observed: Option<mpsc::Receiver<LumaGrid>>,
+    preview_info: Option<PreviewInfo>,
+    retaking: bool,
 }
 
 impl Drop for Pending {
@@ -206,8 +234,24 @@ impl Runtime {
     pub fn take_preview(&mut self) -> Option<Vec<u8>> {
         let pending = self.pending.as_mut()?;
         let preview = pending.preview.as_ref()?.try_recv().ok()?;
+        pending.preview_info = Some(preview.info);
         pending.approval = Some(preview.approve);
         Some(preview.png)
+    }
+
+    pub fn preview_caption(&self) -> Option<&str> {
+        Some(&self.pending.as_ref()?.preview_info.as_ref()?.caption)
+    }
+    pub fn similar_preview(&self) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.preview_info.as_ref())
+            .is_some_and(|info| info.similar)
+    }
+    pub fn retaking(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.retaking && p.preview_info.is_none())
     }
 
     pub fn awaiting_approval(&self) -> bool {
@@ -232,16 +276,24 @@ impl Runtime {
         prompt: Prompt,
         sample: waypilot_perception::pipewire::WindowSample,
     ) {
+        let retake = matches!(prompt, Prompt::Retake);
         self.start_turn(provider, prompt, move |cancel, base| {
+            // Keep only a stream ticket during the countdown. Pull pixels at the end.
+            if retake {
+                for _ in 0..150 {
+                    cancel.check()?;
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
             let candidate = base
                 .map(|grid| watch::wait_for_change(&sample, grid, cancel))
                 .transpose()?;
             cancel.check()?;
-            let (frame, grid) = sample.observation().map_err(GroundingError::from)?;
+            let (frame, grid, stamp) = sample.observation().map_err(GroundingError::from)?;
             if let (Some(base), Some(candidate)) = (base, candidate) {
                 watch::verify(base, &candidate, &grid)?;
             }
-            Ok((frame, grid))
+            Ok((frame, grid, stamp))
         });
     }
 
@@ -252,18 +304,22 @@ impl Runtime {
         load: impl FnOnce(
             &Cancellation,
             Option<&LumaGrid>,
-        ) -> Result<(waypilot_perception::Frame, LumaGrid), RuntimeError>
+        )
+            -> Result<(waypilot_perception::Frame, LumaGrid, FrameStamp), RuntimeError>
         + Send
         + 'static,
     ) {
         let previous = match prompt {
             Prompt::New(_) => None,
-            Prompt::Follow(_) => self.baseline.clone(),
+            Prompt::Follow(_) | Prompt::Retake => self.baseline.clone(),
         };
-        let require_change = matches!(
-            prompt,
-            Prompt::Follow(Feedback::Continue | Feedback::Changed)
-        );
+        let retaking = matches!(prompt, Prompt::Retake);
+        // A manual cloud preview is local and user-reviewable. Never let a coarse
+        // visual threshold prevent it. Automatic and unreviewed requests stay gated.
+        let require_change = matches!(prompt, Prompt::Follow(Feedback::Changed))
+            || (matches!(prompt, Prompt::Follow(Feedback::Continue))
+                && !matches!(provider, Request::Codex(_)));
+        let reference = previous.clone();
         let compare = if require_change {
             previous.clone()
         } else {
@@ -284,13 +340,14 @@ impl Runtime {
             if require_change && compare.is_none() {
                 return Err(RuntimeError::Unchanged);
             }
-            let (frame, grid) = load(cancel, compare.as_deref())?;
+            let (frame, grid, stamp) = load(cancel, compare.as_deref())?;
+            let similar = reference.is_some_and(|base| watch::verify(&base, &grid, &grid).is_err());
             let _ = observed.send(grid);
             let marked = waypilot_grounding::marks::MarkedFrame::observe(&frame, cancel)?;
             drop(frame);
             cancel.check()?;
             if let Request::Codex(gate) = &mut provider {
-                await_consent(tx, marked.png())?;
+                await_consent(tx, marked.png(), PreviewInfo::new(stamp, similar))?;
                 cancel.check()?;
                 gate.grant_for_session("codex");
             }
@@ -304,6 +361,7 @@ impl Runtime {
         });
         if let Some(pending) = self.pending.as_mut() {
             self.baseline = previous;
+            pending.retaking = retaking;
             pending.observed = Some(baseline);
             self.walk = Some(walk);
             pending.model = Some(name);
@@ -391,6 +449,8 @@ impl Runtime {
             preview: None,
             approval: None,
             observed: None,
+            preview_info: None,
+            retaking: false,
         });
         thread::spawn(move || {
             if cancel.check().is_ok() {

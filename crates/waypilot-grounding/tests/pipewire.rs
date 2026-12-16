@@ -137,9 +137,11 @@ fn exercise_window(fixture: Fixture) {
     if changing {
         // Keep the ticket across updates, just like a tucked one-shot watcher.
         let ticket = until(|| stream.snapshot().ok());
-        let first = ticket.luma_grid().unwrap().samples[0];
+        let (_, first_grid, first_stamp) = stream.snapshot().unwrap().observation().unwrap();
+        let first = first_grid.samples[0];
         until(|| (ticket.luma_grid().unwrap().samples[0].abs_diff(first) > 200).then_some(()));
-        let (frame, grid) = ticket.observation().unwrap();
+        let (frame, grid, stamp) = ticket.observation().unwrap();
+        assert!(stamp.number > first_stamp.number);
         assert_eq!(frame.size(), grid.size);
         assert!(frame.pixels()[0].abs_diff(grid.samples[0]) < 5);
         drop(stream);

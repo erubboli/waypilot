@@ -109,11 +109,14 @@ impl UiState {
             ui.text.set_text("");
             ui.history.set_expanded(false);
         }
-        self.cloud_consent.set_label(if show {
-            "Send frame, labels, goal and recent steps to OpenAI once"
-        } else {
-            "Send this frame, labels and question to OpenAI once"
-        });
+        self.cloud_consent
+            .set_label(if show && self.session.similar_preview() {
+                "Send similar frame, labels, goal and steps to OpenAI once"
+            } else if show {
+                "Send frame, labels, goal and recent steps to OpenAI once"
+            } else {
+                "Send this frame, labels and question to OpenAI once"
+            });
     }
 
     pub(super) fn poll_change(&mut self) {

@@ -8,6 +8,7 @@ const LIMIT: usize = 3;
 pub enum Prompt {
     New(String),
     Follow(Feedback),
+    Retake,
 }
 
 #[derive(Clone)]
@@ -33,6 +34,10 @@ impl Runtime {
                 provider,
                 history: vec![],
             }),
+            Prompt::Retake => {
+                let walk = self.walk.as_ref()?;
+                (self.awaiting_approval() && walk.provider == provider).then(|| walk.clone())
+            }
             Prompt::Follow(feedback) => {
                 let mut walk = self.walk.clone()?;
                 if self.state.phase != SessionPhase::Guiding || walk.provider != provider {
@@ -61,6 +66,14 @@ impl Runtime {
     /// arrives, and actual revocation still erases the entire walkthrough.
     pub fn recheck_shared(&mut self) {
         self.stop_watching();
+        // A pop-up can close while the next preview is being prepared. Revoke
+        // the pending frame and approval, but leave a text-only step to retry.
+        if self.state.phase == SessionPhase::Thinking && self.pending.is_some() {
+            self.pending = None;
+            if self.recover(self.state.generation()) {
+                return;
+            }
+        }
         if self.walk.is_some()
             && matches!(
                 self.state.phase,
@@ -175,6 +188,20 @@ mod tests {
         assert!(rt.state.active_plan.is_none());
     }
 
+    #[test]
+    fn popup_closing_mid_capture_cancels_the_frame_not_the_followup_goal() {
+        let mut rt = ready();
+        let walk = rt.prepare(Prompt::Follow(Feedback::Continue), "codex".into());
+        rt.start(|_| Err(super::super::RuntimeError::WorkerExited));
+        rt.walk = walk;
+        let cancel = rt.pending.as_ref().unwrap().cancel.clone();
+        rt.recheck_shared();
+        assert!(cancel.check().is_err());
+        assert!(rt.poll().is_none());
+        assert_eq!(rt.goal(), Some("Save a copy"));
+        assert!(rt.recent().is_empty());
+        assert_eq!(rt.state.phase, SessionPhase::Guiding);
+    }
     #[test]
     fn failed_turn_retries_from_text_only() {
         let mut rt = ready();

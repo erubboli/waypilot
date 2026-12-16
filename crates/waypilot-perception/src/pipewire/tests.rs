@@ -120,7 +120,8 @@ fn live_ticket_tracks_a_changed_source_and_decodes_the_same_observation() {
         assert!(Instant::now() < deadline, "latest sample did not advance");
         thread::sleep(Duration::from_millis(10));
     }
-    let (frame, grid) = ticket.observation().unwrap();
+    let (frame, grid, stamp) = ticket.observation().unwrap();
+    assert!(stamp.number >= 2);
     assert_eq!(grid.size, frame.size());
     assert!(grid.samples.iter().all(|v| *v >= 250));
     assert!(frame.pixels().iter().all(|v| *v >= 250));
