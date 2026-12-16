@@ -182,7 +182,12 @@ fn run_single_tesseract_tsv(
                 "--psm",
                 psm,
                 "-c",
-                "tessedit_do_invert=0",
+                // Sparse UI labels can have the opposite polarity to the page.
+                if psm == "11" {
+                    "tessedit_do_invert=1"
+                } else {
+                    "tessedit_do_invert=0"
+                },
                 "tsv",
             ]),
         Some(image_bytes),
@@ -696,6 +701,54 @@ pub fn inspect_accessible_window(
     Ok(snapshot)
 }
 
+/// Re-read small, widely spaced tabs without tile seams. Only use pixels from
+/// the existing region frame; map results back before dedup and HUD exclusion.
+fn ribbon_words(
+    gray: &[u8],
+    w: u32,
+    h: u32,
+    cancel: &Cancellation,
+) -> Result<Vec<RawTsvWord>, GroundingError> {
+    cancel.check()?;
+    if !(64..=8192).contains(&w) {
+        return Ok(Vec::new());
+    }
+    let rows = h.min(160);
+    let pixels = &gray[..(w * rows) as usize];
+    // Namespace this pass separately from regular tiles in the bounded cache.
+    let key = fnv1a_hash_tile(w | (1 << 31), rows, pixels);
+    if let Some(words) = tile_cache().lock().ok().and_then(|m| m.get(&key).cloned()) {
+        return Ok(words);
+    }
+    let image = image::ImageBuffer::<image::Luma<u8>, _>::from_raw(w, rows, pixels)
+        .expect("region dimensions validated by Frame");
+    let scaled = image::imageops::resize(
+        &image,
+        2 * w,
+        2 * rows,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut pgm = format!("P5\n{} {}\n255\n", 2 * w, 2 * rows).into_bytes();
+    pgm.extend_from_slice(scaled.as_raw());
+    let tsv = run_single_tesseract_tsv(&pgm, "11", cancel)?;
+    let mut words = parse_raw_tsv_words(
+        &tsv,
+        usize::MAX,
+        0.,
+        0.,
+        (f64::from(2 * w), f64::from(2 * rows)),
+        (false, false, false, rows < h),
+    );
+    for word in &mut words {
+        word.left /= 2.;
+        word.top /= 2.;
+        word.width /= 2.;
+        word.height /= 2.;
+    }
+    cache_tile(cancel, key, &words)?;
+    Ok(words)
+}
+
 pub fn inspect_session<B: CaptureBackend>(
     session: &mut CaptureSession<B>,
     window: &WindowInfo,
@@ -707,8 +760,10 @@ pub fn inspect_session<B: CaptureBackend>(
     let frame = session.sample(window.bounds, cancel)?;
     let (w, h) = frame.size();
     let gray = rgb_to_ocr_grayscale(frame.pixels());
-    let (raw_words, cached_tiles, total_tiles) =
+    let (mut raw_words, cached_tiles, total_tiles) =
         run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
+    raw_words.extend(ribbon_words(&gray, w, h, cancel)?);
+    cancel.check()?;
     let elements = finalize_words_to_elements(
         raw_words,
         (w, h),
@@ -1114,6 +1169,58 @@ mod tests {
         GroundingSnapshot, build_grounded_guidance, parse_and_merge_tsv_elements,
         parse_png_dimensions, parse_ppm_p6, rgb_to_ocr_grayscale,
     };
+
+    #[test]
+    #[ignore = "requires English Tesseract"]
+    fn dark_ribbon_on_light_page_finds_view_not_review() {
+        // Synthetic 12px ribbon above a blank page containing only “test”.
+        struct Ribbon;
+        impl super::CaptureBackend for Ribbon {
+            fn capture(
+                &mut self,
+                _: LogicalRect,
+                _: &Cancellation,
+            ) -> Result<waypilot_perception::Frame, super::CaptureError> {
+                let rgb = image::load_from_memory(include_bytes!("../tests/ribbon.png"))
+                    .unwrap()
+                    .into_rgb8();
+                waypilot_perception::Frame::rgb(800, 450, rgb.into_raw())
+            }
+        }
+        let mut session = super::CaptureSession::new(Ribbon);
+        let mut window = waypilot_core::demo::synthetic_desktop_context()
+            .active_window
+            .unwrap();
+        window.bounds = LogicalRect::new(40., 30., 800., 450.);
+        let monitor = test_monitor();
+        let scan = |session: &mut _, hud| {
+            super::inspect_session(session, &window, &monitor, hud, &Cancellation::default())
+                .unwrap()
+        };
+        let snapshot = scan(&mut session, None);
+        let plan = build_grounded_guidance("view", &snapshot);
+        assert_eq!(plan.steps.len(), 1, "{}", plan.summary);
+        let hit = &plan.steps[0].annotations[0];
+        assert_eq!(hit.label, "View");
+        assert!(
+            hit.target_bounds.contains(595., 81.),
+            "{:?}",
+            hit.target_bounds
+        );
+        assert!(hit.confidence >= 0.85, "{}", hit.confidence);
+        assert!(
+            snapshot
+                .elements
+                .iter()
+                .any(|el| el.text.as_untrusted() == "test")
+        );
+        let masked = scan(&mut session, Some(hit.target_bounds));
+        assert!(
+            build_grounded_guidance("\"View\"", &masked)
+                .steps
+                .is_empty()
+        );
+    }
 
     #[test]
     fn stopped_worker_cannot_repopulate_cache() {
