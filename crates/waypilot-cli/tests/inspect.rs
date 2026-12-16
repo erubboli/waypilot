@@ -1,6 +1,18 @@
 use std::process::Command;
 
 #[test]
+fn model_mode_cannot_start_demo_or_automatic_capture() {
+    for flag in ["--demo", "--scan"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_waypilot"))
+            .args(["gui", "--ollama", "local", flag])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+}
+
+#[test]
 fn conflicting_capture_modes_are_rejected_before_desktop_access() {
     let output = Command::new(env!("CARGO_BIN_EXE_waypilot"))
         .args(["inspect", "--accessibility-only", "--ocr-only"])

@@ -31,6 +31,9 @@ jobs:
       - name: Verify synthetic PipeWire capture and OCR
         run: cargo test --locked -p waypilot-grounding --test pipewire -- --ignored
         timeout-minutes: 3
+      - name: Verify marked-frame guidance with a loopback provider
+        run: cargo test --locked -p waypilot-providers -- --ignored
+        timeout-minutes: 3
       - name: Smoke test CLI commands
         run: |
           cargo run -p waypilot-cli -- doctor --json

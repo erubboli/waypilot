@@ -22,7 +22,7 @@ optdepends=(
   'grim: Ephemeral in-memory Wayland window region capture'
   'tesseract: Local OCR visual grounding'
   'tesseract-data-eng: English data for local OCR'
-  'ollama: Offline local vision and text inference'
+  'ollama: Local vision guidance while sharing a window'
 )
 makedepends=('cargo' 'pkgconf')
 checkdepends=('dbus')
