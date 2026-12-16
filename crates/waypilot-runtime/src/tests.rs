@@ -133,6 +133,40 @@ fn approval_is_bound_to_one_preview_and_revoked_on_stop() {
 }
 
 #[test]
+#[ignore = "requires English Tesseract"]
+fn followup_prepares_a_new_preview_but_never_inherits_approval() {
+    let mut runtime = Runtime::default();
+    let provider = Request::Codex(Default::default());
+    runtime.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    runtime.walk = runtime.prepare(Prompt::New("Export".into()), provider.label());
+    runtime.next_step();
+    let current = runtime.state.active_plan.as_ref().unwrap().steps[1]
+        .instruction
+        .clone();
+    runtime.start_turn(provider, Prompt::Follow(Feedback::Changed), || {
+        Ok(waypilot_perception::Frame::rgb(320, 180, vec![255; 320 * 180 * 3]).unwrap())
+    });
+    assert!(runtime.state.active_plan.is_none());
+    assert_eq!(runtime.goal(), Some("Export"));
+    assert_eq!(runtime.recent()[0].instruction, current);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let png = loop {
+        if let Some(png) = runtime.take_preview() {
+            break png;
+        }
+        assert!(runtime.poll().is_none());
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(png.starts_with(b"\x89PNG"));
+    assert!(runtime.awaiting_approval());
+    runtime.sharing_ended();
+    assert!(!runtime.awaiting_approval());
+    assert!(runtime.goal().is_none());
+    assert!(runtime.poll().is_none());
+}
+
+#[test]
 fn stop_discards_results_and_invalidates_workers() {
     let mut runtime = Runtime::default();
     let token = pending(&mut runtime);

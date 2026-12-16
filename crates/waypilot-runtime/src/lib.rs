@@ -32,7 +32,11 @@ impl From<waypilot_core::worker::WorkerError> for RuntimeError {
 }
 
 mod lookup;
+mod walkthrough;
+mod watch;
 pub use lookup::LocalLookup;
+pub use walkthrough::Prompt;
+pub use waypilot_providers::Feedback;
 pub use waypilot_providers::Request;
 
 type Completion = Result<GuidancePlan, RuntimeError>;
@@ -75,6 +79,8 @@ pub struct Runtime {
     state: SessionCoordinator,
     pending: Option<Pending>,
     live_target: Option<LiveTarget>,
+    walk: Option<walkthrough::Walkthrough>,
+    watch: Option<watch::Watch>,
 }
 
 struct LiveTarget {
@@ -93,6 +99,7 @@ pub enum Resume {
 
 impl Runtime {
     pub fn pause(&mut self) -> bool {
+        self.stop_watching();
         self.state.pause()
     }
 
@@ -138,22 +145,29 @@ impl Runtime {
     }
 
     pub fn prev_step(&mut self) -> bool {
+        self.stop_watching();
         self.state.prev_step()
     }
     pub fn next_step(&mut self) -> bool {
+        self.stop_watching();
         self.state.next_step()
     }
 
-    pub fn clear_annotations(&mut self) {
+    fn discard_work(&mut self) {
+        self.stop_watching();
+        self.walk = None;
         self.pending = None;
         self.live_target = None;
+    }
+
+    pub fn clear_annotations(&mut self) {
+        self.discard_work();
         self.state.clear_annotations();
     }
 
     pub fn apply_shield(&mut self, verdict: ShieldVerdict) {
         if !verdict.is_allowed() && !matches!(self.state.phase, SessionPhase::ShieldPaused { .. }) {
-            self.pending = None;
-            self.live_target = None;
+            self.discard_work();
             clear_ephemeral_tile_cache();
         }
         self.state.apply_shield(verdict);
@@ -205,15 +219,33 @@ impl Runtime {
     /// captures, local files and demo fixtures stay in the deterministic path.
     pub fn ask_shared(
         &mut self,
-        mut provider: Request,
-        question: String,
+        provider: Request,
+        prompt: Prompt,
         sample: waypilot_perception::pipewire::WindowSample,
     ) {
+        self.start_turn(provider, prompt, move || {
+            sample.decode().map_err(GroundingError::from)
+        });
+    }
+
+    fn start_turn(
+        &mut self,
+        mut provider: Request,
+        prompt: Prompt,
+        load: impl FnOnce() -> Result<waypilot_perception::Frame, GroundingError> + Send + 'static,
+    ) {
         let name = provider.label();
+        let Some(walk) = self.prepare(prompt, name.clone()) else {
+            return;
+        };
+        let context = walk.clone();
         let (tx, rx) = mpsc::channel();
         self.start(move |cancel| {
             cancel.check()?;
-            let frame = sample.decode().map_err(GroundingError::from)?;
+            if context.goal.trim().is_empty() || context.goal.chars().count() > 4096 {
+                return Err(waypilot_providers::ProviderError::Question.into());
+            }
+            let frame = load()?;
             let marked = waypilot_grounding::marks::MarkedFrame::observe(&frame, cancel)?;
             drop(frame);
             cancel.check()?;
@@ -223,10 +255,15 @@ impl Runtime {
                 gate.grant_for_session("codex");
             }
             Ok(waypilot_providers::guide(
-                provider, &question, &marked, cancel,
+                provider,
+                &context.goal,
+                &context.history,
+                &marked,
+                cancel,
             )?)
         });
         if let Some(pending) = self.pending.as_mut() {
+            self.walk = Some(walk);
             pending.model = Some(name);
             pending.preview = Some(rx);
         }
@@ -239,8 +276,7 @@ impl Runtime {
     }
 
     pub fn emergency_stop(&mut self) {
-        self.pending = None;
-        self.live_target = None;
+        self.discard_work();
         self.state.emergency_stop();
         clear_ephemeral_tile_cache();
     }
@@ -339,7 +375,9 @@ impl Runtime {
                 Ok(())
             }
             Err(err) => {
-                self.clear_annotations();
+                if !self.recover(generation) {
+                    self.clear_annotations();
+                }
                 Err(err)
             }
         })

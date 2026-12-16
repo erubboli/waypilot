@@ -1,6 +1,7 @@
 mod dock;
 mod share;
 mod targets;
+mod walkthrough;
 use share::Share;
 use std::cell::RefCell;
 use std::fs;
@@ -92,6 +93,9 @@ struct UiState {
     guidance_summary: gtk4::Label,
     step_detail_label: gtk4::Label,
     step_nav_box: gtk4::Box,
+    prev_btn: gtk4::Button,
+    next_btn: gtk4::Button,
+    walkthrough: walkthrough::Panel,
     targets: targets::TargetPanel,
     step_counter_label: gtk4::Label,
     screenshot_box: gtk4::Box,
@@ -335,6 +339,7 @@ impl UiState {
 
     fn sync_widgets(&mut self) {
         self.render_share();
+        self.render_walkthrough();
         self.dock.sharing(self.share.running());
         // 1. Status dot & compact state chip
         for cls in ["wp-dot-idle", "wp-dot-guiding", "wp-dot-paused"] {
@@ -359,7 +364,11 @@ impl UiState {
             SessionPhase::Guiding => {
                 self.status_dot.add_css_class("wp-dot-guiding");
                 self.phase_chip.add_css_class("wp-state-chip-guiding");
-                self.phase_chip.set_text("GUIDING");
+                self.phase_chip.set_text(if self.session.watching() {
+                    "WATCHING"
+                } else {
+                    "GUIDING"
+                });
             }
             SessionPhase::ShieldPaused { .. } => {
                 self.status_dot.add_css_class("wp-dot-paused");
@@ -375,7 +384,13 @@ impl UiState {
                 self.status_dot.add_css_class("wp-dot-idle");
                 self.phase_chip
                     .set_text(if self.session.pending_model().is_some() {
-                        if self.codex { "CLOUD" } else { "OLLAMA" }
+                        if self.session.awaiting_approval() {
+                            "REVIEW"
+                        } else if self.codex {
+                            "CLOUD"
+                        } else {
+                            "OLLAMA"
+                        }
                     } else {
                         "SCANNING"
                     });
@@ -486,14 +501,19 @@ impl UiState {
                     show_drawer = true;
                     self.guidance_summary.set_text(&plan.summary);
                     if let Some(step) = plan.steps.get(session.current_step_idx) {
+                        let note = self.status_notice.as_deref().unwrap_or(&step.rationale);
                         self.step_detail_label
-                            .set_text(&format!("{}  —  {}", step.instruction, step.rationale));
+                            .set_text(&format!("{}  —  {}", step.instruction, note));
+                        self.prev_btn.set_sensitive(session.current_step_idx > 0);
+                        self.next_btn
+                            .set_sensitive(session.current_step_idx + 1 < plan.steps.len());
                         self.step_counter_label.set_text(&format!(
                             "{} / {}",
                             session.current_step_idx + 1,
                             plan.steps.len()
                         ));
-                        self.step_nav_box.set_visible(true);
+                        self.step_nav_box
+                            .set_visible(self.session.goal().is_none() || plan.steps.len() > 1);
                     } else {
                         self.step_detail_label.set_text(
                             "Tip: Click the target chip above (or press Ctrl+Tab) to switch target windows, or refine your search term.",
@@ -712,6 +732,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     let prev_btn = gtk4::Button::with_label("← Prev");
     prev_btn.add_css_class("wp-ghost-btn");
     let next_btn = gtk4::Button::with_label("Next →");
+    next_btn.set_tooltip_text(Some(
+        "Next instruction from the same snapshot. Use Continue to check a new frame.",
+    ));
     next_btn.add_css_class("wp-action-btn");
     let clear_ann_btn = gtk4::Button::with_label("Clear");
     clear_ann_btn.add_css_class("wp-ghost-btn");
@@ -780,6 +803,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         .visible(false)
         .build();
     body.append(&cloud_preview);
+    let walkthrough = walkthrough::Panel::new(&drawer_revealer_box, &body);
     let cloud_consent =
         gtk4::Button::with_label("Send this frame, labels and question to OpenAI once");
     cloud_consent.set_visible(false);
@@ -818,6 +842,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         guidance_summary,
         step_detail_label,
         step_nav_box,
+        prev_btn: prev_btn.clone(),
+        next_btn: next_btn.clone(),
+        walkthrough,
         targets,
         step_counter_label,
         screenshot_box,
@@ -828,6 +855,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
 
     dock::connect(&state, &pill_win);
     UiState::connect_lookup(&state);
+    UiState::connect_walkthrough(&state);
     state.borrow_mut().check_shield();
     state.borrow_mut().sync_widgets();
     let st = Rc::clone(&state);
@@ -1010,6 +1038,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         let st = Rc::clone(&state);
         glib::timeout_add_local(Duration::from_millis(25), move || {
             let mut s = st.borrow_mut();
+            s.poll_change();
             if let Some(png) = s.session.take_preview() {
                 match gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(png)) {
                     Ok(texture) => s.cloud_preview.set_paintable(Some(&texture)),

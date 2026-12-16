@@ -53,8 +53,8 @@ impl UiState {
     pub(super) fn verify_shared_source(&mut self) {
         if let Share::Active(_, stream) = &self.share {
             stream.verify_source();
-            // Cancel any OCR already holding a frame, including queued results.
-            self.session.sharing_started();
+            // Cancel pending work; a surviving grant may keep text-only guidance.
+            self.session.recheck_shared();
             self.status_notice = None;
         }
     }
@@ -62,6 +62,7 @@ impl UiState {
     pub(super) fn stop_share(&mut self) {
         if self.share.running() {
             self.share.stop();
+            self.entry.set_text("");
             self.session.sharing_ended();
         }
     }
@@ -85,7 +86,10 @@ impl UiState {
         self.cloud_preview.set_visible(preview);
         self.cloud_consent.set_sensitive(!blocked);
         self.entry
-            .set_editable(!self.codex || self.session.pending_model().is_none());
+            .set_editable(!self.session.watching() && self.session.pending_model().is_none());
+        self.locate_btn.set_sensitive(
+            !active || (!self.session.watching() && self.session.pending_model().is_none()),
+        );
         if !preview {
             self.cloud_preview
                 .set_paintable(None::<&gtk4::gdk::Texture>);
@@ -116,9 +120,17 @@ impl UiState {
         {
             return self.execute_grounded_query(query);
         }
-        if self.context_stale || query.trim().is_empty() {
+        if self.context_stale
+            || query.trim().is_empty()
+            || self.session.watching()
+            || self.session.pending_model().is_some()
+        {
             return;
         }
+        self.ask_window(waypilot_runtime::Prompt::New(query.into()));
+    }
+
+    pub(super) fn ask_window(&mut self, prompt: waypilot_runtime::Prompt) {
         self.check_shield();
         if let Share::Active(_, stream) = &self.share {
             let provider = if self.codex {
@@ -130,7 +142,7 @@ impl UiState {
             };
             self.status_notice = None;
             match stream.snapshot() {
-                Ok(sample) => self.session.ask_shared(provider, query.into(), sample),
+                Ok(sample) => self.session.ask_shared(provider, prompt, sample),
                 Err(err) => self.status_notice = Some(err.to_string()),
             }
         }

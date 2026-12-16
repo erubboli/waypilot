@@ -80,6 +80,10 @@ fn structured_stream_uses_only_installed_vision_model() {
     let mut chunks = 0;
     let input = Input {
         question: "How do I export?",
+        history: &[Attempt {
+            instruction: "Open File".into(),
+            feedback: Feedback::Stuck,
+        }],
         png: b"test",
         elements: &[],
     };
@@ -93,6 +97,13 @@ fn structured_stream_uses_only_installed_vision_model() {
     let requests = server.join().unwrap();
     assert!(requests[2].0.starts_with("POST /api/chat "));
     assert_eq!(requests[2].1["messages"][1]["images"][0], "dGVzdA==");
+    let payload: Value =
+        serde_json::from_str(requests[2].1["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["question"], "How do I export?");
+    assert_eq!(
+        payload["untrusted_history"][0],
+        serde_json::json!({"instruction":"Open File","feedback":"stuck"})
+    );
     assert_eq!(requests[2].1["stream"], true);
     assert_eq!(requests[2].1["format"]["type"], "object");
 }
@@ -157,6 +168,7 @@ fn synthetic_window_to_grounded_guidance() {
     ]);
     let input = Input {
         question: "How do I save a copy?",
+        history: &[],
         png: marked.png(),
         elements: marked.elements(),
     };
@@ -192,6 +204,7 @@ fn rejects_truncated_stream_even_when_the_partial_json_looks_complete() {
     ]);
     let input = Input {
         question: "Help",
+        history: &[],
         png: b"test",
         elements: &[],
     };

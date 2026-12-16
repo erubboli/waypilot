@@ -158,10 +158,10 @@ impl InferenceProvider for Codex<'_> {
         }
         let dir = workspace()?;
         login(self.executable, dir.path()).await?;
-        let payload = json!({"question":input.question,"untrusted_elements":input.elements});
+        let payload = input.payload();
         let prompt = format!(
             "{}\nDo not use any tools. Use null for absent targets or boxes.\n{payload}",
-            super::ollama::SYSTEM
+            super::SYSTEM
         );
         std::fs::write(dir.path().join("schema.json"), schema().to_string())
             .and_then(|_| std::fs::write(dir.path().join("frame.png"), input.png))

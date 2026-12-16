@@ -40,8 +40,19 @@ struct Layout {
     bgr: bool,
 }
 
+/// A bounded local change signal, not a capture history. Never sent to a provider.
+pub struct LumaGrid {
+    pub size: (u32, u32),
+    pub samples: [u8; Self::LEN],
+}
+impl LumaGrid {
+    const COLS: usize = 96;
+    const ROWS: usize = 54;
+    pub const LEN: usize = Self::COLS * Self::ROWS;
+}
+
 impl Layout {
-    fn unpack(self, data: &[u8]) -> Result<Frame, StreamError> {
+    fn validate(self, data: &[u8]) -> Result<usize, StreamError> {
         use StreamError::InvalidFrame;
         let (x, y, w, h) = self.crop;
         if w == 0
@@ -59,20 +70,56 @@ impl Layout {
         if len > data.len() {
             return Err(InvalidFrame);
         }
+        Ok(len)
+    }
+
+    fn row(self, data: &[u8], row: u32) -> Result<&[u8], StreamError> {
+        use StreamError::InvalidFrame;
+        let (x, _, w, _) = self.crop;
+        let delta = (row as isize)
+            .checked_mul(self.stride as isize)
+            .ok_or(InvalidFrame)?;
+        let start = self
+            .offset
+            .checked_add_signed(delta)
+            .and_then(|v| v.checked_add(x as usize * 4))
+            .ok_or(InvalidFrame)?;
+        data.get(start..)
+            .and_then(|r| r.get(..w as usize * 4))
+            .ok_or(InvalidFrame)
+    }
+
+    fn grid(self, data: &[u8]) -> Result<LumaGrid, StreamError> {
+        self.validate(data)?;
+        let (_, y, w, h) = self.crop;
+        let mut samples = [0; LumaGrid::LEN];
+        for (i, row) in samples
+            .as_chunks_mut::<{ LumaGrid::COLS }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let offset = (2 * i + 1) * h as usize / (2 * LumaGrid::ROWS);
+            let line = self.row(data, y + offset as u32)?;
+            for (j, sample) in row.iter_mut().enumerate() {
+                let x = (2 * j + 1) * w as usize / (2 * LumaGrid::COLS);
+                let [a, g, b, _] = line.as_chunks::<4>().0[x];
+                *sample = ((u16::from(a) + 2 * u16::from(g) + u16::from(b)) / 4) as u8;
+            }
+        }
+        Ok(LumaGrid {
+            size: (w, h),
+            samples,
+        })
+    }
+
+    fn unpack(self, data: &[u8]) -> Result<Frame, StreamError> {
+        use StreamError::InvalidFrame;
+        let len = self.validate(data)?;
+        let (_, y, w, h) = self.crop;
         let mut rgb = Vec::with_capacity(len / 4 * 3);
         for row in y..y + h {
-            let delta = (row as isize)
-                .checked_mul(self.stride as isize)
-                .ok_or(InvalidFrame)?;
-            let start = self
-                .offset
-                .checked_add_signed(delta)
-                .and_then(|v| v.checked_add(x as usize * 4))
-                .ok_or(InvalidFrame)?;
-            let bytes = data
-                .get(start..)
-                .and_then(|r| r.get(..w as usize * 4))
-                .ok_or(InvalidFrame)?;
+            let bytes = self.row(data, row)?;
             for &[a, g, b, _] in bytes.as_chunks::<4>().0 {
                 if self.bgr {
                     rgb.extend_from_slice(&[b, g, a]);
@@ -91,11 +138,23 @@ pub struct WindowSample(Shared);
 
 impl WindowSample {
     pub fn decode(self) -> Result<Frame, StreamError> {
+        self.read_latest(Layout::unpack)
+    }
+
+    /// Sample directly from the mapped buffer without allocating a full RGB frame.
+    pub fn luma_grid(&self) -> Result<LumaGrid, StreamError> {
+        self.read_latest(Layout::grid)
+    }
+
+    fn read_latest<T>(
+        &self,
+        read: impl FnOnce(Layout, &[u8]) -> Result<T, StreamError>,
+    ) -> Result<T, StreamError> {
         let sample = match &*self.0.lock().map_err(|_| StreamError::Disconnected)? {
             Slot::Latest(sample) => sample.clone(),
             _ => return Err(StreamError::Disconnected),
         };
-        let frame = Self::decode_sample(&sample)?;
+        let frame = Self::decode_sample(&sample, read)?;
         if !matches!(
             *self.0.lock().map_err(|_| StreamError::Disconnected)?,
             Slot::Latest(_)
@@ -105,7 +164,10 @@ impl WindowSample {
         Ok(frame)
     }
 
-    fn decode_sample(sample: &gst::Sample) -> Result<Frame, StreamError> {
+    fn decode_sample<T>(
+        sample: &gst::Sample,
+        read: impl FnOnce(Layout, &[u8]) -> Result<T, StreamError>,
+    ) -> Result<T, StreamError> {
         use StreamError::InvalidFrame;
         let info =
             VideoInfo::from_caps(sample.caps().ok_or(InvalidFrame)?).map_err(|_| InvalidFrame)?;
@@ -129,14 +191,16 @@ impl WindowSample {
             .map(|m| m.rect())
             .unwrap_or((0, 0, size.0, size.1));
         let mapped = buffer.map_readable().map_err(|_| InvalidFrame)?;
-        Layout {
-            size,
-            offset,
-            stride,
-            crop,
-            bgr,
-        }
-        .unpack(mapped.as_slice())
+        read(
+            Layout {
+                size,
+                offset,
+                stride,
+                crop,
+                bgr,
+            },
+            mapped.as_slice(),
+        )
     }
 }
 
