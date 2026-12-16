@@ -90,6 +90,12 @@ Each question sends one marked PNG (up to 1568 pixels on its longest side), a ta
 
 The HUD shows the validated steps once streaming is complete. Positions are relative to the shared snapshot, not the current desktop. Unknown IDs and confidence below 0.70 produce no position. A valid model box without an ID is labeled as an estimate. After changing menus or windows, ask again for a fresh observation.
 
+## Move Waypilot out of the way
+
+Click **Tuck** (`Ctrl+M`) to shrink the HUD to a strip in the opposite right corner. Click **Restore** to return to the same step and position. Sharing stays active and **ESC** remains available. Neither action takes a new screenshot or sends another request.
+
+On Wayland layer-shell, **Move** (`Ctrl+Shift+M`) cycles between top center, bottom center, top right and bottom right. While tucked it switches between the two right corners. The shortcuts work when Waypilot has keyboard focus.
+
 ## Find the suggested control
 
 For both ChatGPT and Ollama, the HUD highlights the current step on a **snapshot**, not live video. Teal outlines a label found by OCR. Amber outlines a model estimate. Previous and Next change the highlight without another upload. A step without a validated target has no picture.
@@ -117,6 +123,8 @@ Type `text "waypilot for the win"` or simply `"waypilot for the win"` to require
 | Key | Action |
 |---|---|
 | `Escape` | Emergency Stop: clear annotations, cancel active request, halt session |
+| `Ctrl+M` | Tuck or restore the HUD without ending the session |
+| `Ctrl+Shift+M` | Move the HUD to another edge on layer-shell |
 | `Ctrl+P` | Pause or resume guidance. Live guidance requires the original window and a fresh scan. |
 | `Ctrl+D` | Toggle synthetic Demo guidance overlay annotations |
 | `Ctrl+O` | Load local screenshot for offline inspection |
