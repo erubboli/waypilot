@@ -127,41 +127,42 @@ fn rejects_another_window_layer_or_missing_surface_data() {
     let client = serde_json::json!({"at":[100,100],"size":[400,300],"workspace":{"id":win.workspace.id},"mapped":true,"hidden":false,"pinned":false,"address":win.address});
     let clients = serde_json::json!([client]);
     let check = |layers: &serde_json::Value, clients: &serde_json::Value| {
-        unobstructed(
+        check_surfaces(
             &layers.to_string(),
             &clients.to_string(),
             &mon,
             &win,
             &at,
             &[],
+            &serde_json::Value::Null,
         )
+        .is_ok()
     };
-    assert_eq!(check(&layers, &clients), Some(true));
-    assert_eq!(check(&layers, &serde_json::json!([])), Some(false));
-    assert_eq!(check(&layers, &serde_json::json!([{}])), None);
+    assert!(check(&layers, &clients));
+    assert!(!check(&layers, &serde_json::json!([])));
+    assert!(!check(&layers, &serde_json::json!([{}])));
     let mut other = client.clone();
     other["address"] = "0x2".into();
-    assert_eq!(
-        check(&layers, &serde_json::json!([client, other])),
-        Some(false)
-    );
+    assert!(!check(&layers, &serde_json::json!([client, other])));
     let evidence = [LogicalRect::new(440., 370., 55., 24.)];
     let verify = |layers: &serde_json::Value| {
-        unobstructed(
+        check_surfaces(
             &layers.to_string(),
             &clients.to_string(),
             &mon,
             &win,
             &at,
             &evidence,
+            &serde_json::Value::Null,
         )
+        .is_ok()
     };
-    assert_eq!(verify(&layers), Some(true));
+    assert!(verify(&layers));
     layers[&mon.name]["levels"]["3"] = serde_json::json!([{"x":480,"y":375,"w":130,"h":100}]);
-    assert_eq!(verify(&layers), Some(false));
-    assert_eq!(check(&layers, &clients), Some(true));
+    assert!(!verify(&layers));
+    assert!(check(&layers, &clients));
     layers[&mon.name]["levels"]["3"] = serde_json::json!([{"x":140,"y":180,"w":130,"h":100}]);
-    assert_eq!(check(&layers, &clients), Some(false));
+    assert!(!check(&layers, &clients));
 }
 
 #[test]

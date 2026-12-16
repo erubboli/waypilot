@@ -67,6 +67,9 @@ impl Refresh {
     }
 }
 
+const POINTER_INTERRUPTED: &str =
+    "Pointer task interrupted by a desktop change. Check the window and locate again.";
+
 struct UiState {
     session: Runtime,
     dock: dock::Controls,
@@ -203,8 +206,18 @@ impl UiState {
         self.sync_widgets();
     }
 
+    fn desktop_changed(&mut self) {
+        if self.session.pointer_pending() {
+            self.status_notice = Some(POINTER_INTERRUPTED.into());
+        }
+        self.session.invalidate_desktop();
+    }
+
     fn apply_context(&mut self, next_ctx: DesktopContext) {
-        if self.context_stale && self.session.goal().is_none() {
+        if self.context_stale
+            && self.session.goal().is_none()
+            && self.status_notice.as_deref() != Some(POINTER_INTERRUPTED)
+        {
             self.status_notice = None;
         }
         self.context_stale = false;
@@ -213,7 +226,7 @@ impl UiState {
         let monitors_changed = self.context.monitors != next_ctx.monitors;
         self.context = next_ctx;
         if monitors_changed || previous != self.selected_window() {
-            self.session.invalidate_desktop();
+            self.desktop_changed();
         }
 
         // Clear stale pin if that window closed.
@@ -1241,7 +1254,7 @@ fn request_refresh(state: &Rc<RefCell<UiState>>, invalidate: bool) {
     }
     if invalidate {
         s.context_stale = true;
-        s.session.invalidate_desktop();
+        s.desktop_changed();
         s.sync_widgets();
     }
     if !s.refresh.request(invalidate) {
