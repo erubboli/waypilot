@@ -45,7 +45,7 @@ mod walkthrough;
 mod watch;
 pub use lookup::LocalLookup;
 pub use walkthrough::Prompt;
-pub use waypilot_grounding::accessibility::menus;
+pub use waypilot_grounding::accessibility::{controls, menus};
 pub use waypilot_providers::Feedback;
 pub use waypilot_providers::Request;
 

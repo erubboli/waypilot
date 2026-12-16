@@ -48,6 +48,13 @@ impl Node {
     fn get_state(&self) -> StateSet {
         let mut states =
             StateSet::new(State::Visible | State::Showing | State::Enabled | State::Focused);
+        states.insert(State::Sensitive);
+        if self.role == Role::CheckBox && self.calls.load(SeqCst) % 2 == 1 {
+            states.insert(State::Checked);
+        }
+        if self.name == "Preview" && self.calls.load(SeqCst) > 0 {
+            states.remove(State::Enabled);
+        }
         let depth = match self.name.as_str() {
             "Export" | "Delete" => 1,
             "PDF" => 2,
@@ -139,7 +146,21 @@ fn private_registry_selects_only_unique_pid_and_title() {
                 "/editor",
                 node(Role::Frame, "Editor", &["/button", "/password", "/editor"]),
             ),
-            ("/window", node(Role::Frame, "Document", &["/bar"])),
+            (
+                "/window",
+                node(
+                    Role::Frame,
+                    "Document",
+                    &[
+                        "/bar", "/wrap", "/preview", "/remove", "/search1", "/search2",
+                    ],
+                ),
+            ),
+            ("/wrap", node(Role::CheckBox, "Word wrap", &[])),
+            ("/preview", node(Role::Button, "Preview", &[])),
+            ("/remove", node(Role::Button, "Delete", &[])),
+            ("/search1", node(Role::Button, "Search", &[])),
+            ("/search2", node(Role::Button, "Search", &[])),
             ("/bar", node(Role::MenuBar, "", &["/file", "/button"])),
             ("/file", node(Role::Menu, "File", &["/export", "/delete"])),
             ("/export", node(Role::Menu, "Export", &["/pdf"])),
@@ -155,6 +176,10 @@ fn private_registry_selects_only_unique_pid_and_title() {
             ("/nested", node(Role::Button, "private", &[])),
         ] {
             server.at(path, object).await.unwrap();
+        }
+        for path in ["/wrap", "/preview", "/remove", "/search1", "/search2"] {
+            server.at(path, Component).await.unwrap();
+            server.at(path, MenuAction(calls.clone())).await.unwrap();
         }
         for path in ["/file", "/export", "/delete", "/pdf", "/button"] {
             server.at(path, MenuAction(calls.clone())).await.unwrap();
@@ -191,6 +216,52 @@ fn private_registry_selects_only_unique_pid_and_title() {
             "Open settings"
         );
         win.title = "Document".into();
+        use super::controls::{Outcome, review_on};
+        use waypilot_core::snapshot::Proposal::{Press, SetChecked};
+        for (label, request) in [
+            ("Delete", Press),
+            ("Search", Press),
+            ("Word wrap", Press),
+            ("Preview", SetChecked(true)),
+            ("Word wrap", SetChecked(false)),
+        ] {
+            assert!(
+                review_on(&client, &win, &mon, label, &request)
+                    .await
+                    .is_none()
+            );
+        }
+        let checkbox = || review_on(&client, &win, &mon, "Word wrap", &SetChecked(true));
+        let stale = checkbox().await.unwrap();
+        calls.store(1, SeqCst);
+        assert_eq!(stale.run(&|| true).await, Outcome::Stopped);
+        assert_eq!(calls.swap(0, SeqCst), 1);
+        assert_eq!(
+            checkbox().await.unwrap().run(&|| true).await,
+            Outcome::Checked(true)
+        );
+        assert!(checkbox().await.is_none());
+        assert_eq!(
+            review_on(&client, &win, &mon, "Word wrap", &SetChecked(false))
+                .await
+                .unwrap()
+                .run(&|| true)
+                .await,
+            Outcome::Checked(false)
+        );
+        assert_eq!(calls.swap(0, SeqCst), 2);
+        let button = || review_on(&client, &win, &mon, "Preview", &Press);
+        assert_eq!(
+            button().await.unwrap().run(&|| false).await,
+            Outcome::Stopped
+        );
+        assert_eq!(calls.load(SeqCst), 0);
+        assert_eq!(
+            button().await.unwrap().run(&|| true).await,
+            Outcome::ButtonChanged
+        );
+        assert!(button().await.is_none());
+        assert_eq!(calls.swap(0, SeqCst), 1);
         let route = vec!["File".to_owned(), "Export".to_owned(), "PDF".to_owned()];
         let review = || menus::review_on(&client, &win, &mon, &route);
         assert!(

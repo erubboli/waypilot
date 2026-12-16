@@ -5,7 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 use waypilot_core::demo::synthetic_desktop_context;
-use waypilot_grounding::{Cancellation, accessibility::menus};
+use waypilot_core::snapshot::Proposal;
+use waypilot_grounding::{
+    Cancellation,
+    accessibility::{controls, menus},
+};
 struct Fixture(Child);
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -16,7 +20,7 @@ impl Drop for Fixture {
 
 #[test]
 #[ignore = "requires a private GTK3 Broadway display, D-Bus and AT-SPI registry"]
-fn opens_a_real_gtk_menu_without_activating_the_command() {
+fn verifies_gtk_controls_and_stops_before_a_menu_command() {
     assert_eq!(std::env::var("GDK_BACKEND").as_deref(), Ok("broadway"));
     let mut app = Fixture(
         Command::new("python3")
@@ -42,6 +46,19 @@ root.set_submenu(drop)
 bar.append(root)
 box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
 box.pack_start(bar, False, False, 0)
+wrap = Gtk.CheckButton(label='Word wrap')
+preview = Gtk.Button(label='Preview')
+preview.connect('clicked', lambda button: button.set_sensitive(False))
+box.pack_start(wrap, False, False, 0)
+box.pack_start(preview, False, False, 0)
+zoom = Gtk.Button(label='Zoom in')
+clicks = []
+def zoom_once(*_):
+    if clicks:
+        os._exit(43)
+    clicks.append(1)
+zoom.connect('clicked', zoom_once)
+box.pack_start(zoom, False, False, 0)
 win.add(box)
 win.show_all()
 Gtk.main()
@@ -56,11 +73,11 @@ Gtk.main()
     win.title = format!("Waypilot fixture {}", app.0.id());
     let mon = ctx.focused_monitor.unwrap();
     let cancel = Cancellation::default();
-    let route = vec!["File".into(), "Export".into(), "PDF".into()];
+    let route = Proposal::Menus(vec!["File".into(), "Export".into(), "PDF".into()]);
     let start = Instant::now();
     let ticket = loop {
         assert!(app.0.try_wait().unwrap().is_none());
-        if let Some(review) = menus::review(&win, &mon, &route, &cancel) {
+        if let Some(review) = controls::review(&win, &mon, "File", &route, &cancel) {
             break review;
         }
         assert!(
@@ -69,9 +86,37 @@ Gtk.main()
         );
         thread::sleep(Duration::from_millis(120));
     };
+    let review =
+        |name: &str, intent: Proposal| controls::review(&win, &mon, name, &intent, &cancel);
+    let mut stale = review("Word wrap", Proposal::SetChecked(true));
+    for desired in [true, false] {
+        let check = review("Word wrap", Proposal::SetChecked(desired)).unwrap();
+        assert_eq!(
+            check.execute(&cancel, || true),
+            controls::Outcome::Checked(desired)
+        );
+        assert!(review("Word wrap", Proposal::SetChecked(desired)).is_none());
+        if desired {
+            assert_eq!(
+                stale.take().unwrap().execute(&cancel, || true),
+                controls::Outcome::Stopped
+            );
+        }
+    }
+    let button = review("Preview", Proposal::Press).expect("GTK button not discoverable");
+    assert_eq!(
+        button.execute(&cancel, || true),
+        controls::Outcome::ButtonChanged
+    );
+    assert!(review("Preview", Proposal::Press).is_none());
+    let zoom = review("Zoom in", Proposal::Press).unwrap();
+    assert_eq!(
+        zoom.execute(&cancel, || true),
+        controls::Outcome::Unverified
+    );
     assert_eq!(
         ticket.execute(&cancel, || true),
-        menus::Outcome::StoppedBeforeCommand(2)
+        controls::Outcome::Menu(menus::Outcome::StoppedBeforeCommand(2))
     );
     thread::sleep(Duration::from_millis(120));
     assert!(app.0.try_wait().unwrap().is_none());

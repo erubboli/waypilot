@@ -179,15 +179,18 @@ fn synthetic_window_to_grounded_guidance() {
     assert!(plan.steps.iter().all(|s| s.annotations.is_empty()));
     let target = plan.steps[0].snapshot_target.as_ref().unwrap();
     assert_eq!(target.label.as_deref(), Some("EXPORT"));
-    assert_eq!(target.menu_path, ["Export", "Images"]);
+    assert_eq!(
+        target.proposal,
+        Some(Proposal::Menus(vec!["Export".into(), "Images".into()]))
+    );
     let wrong=Advice::parse(r#"{"summary":"Test","steps":[{"instruction":"Other","target_element_id":1,"menu_path":["Other"],"confidence":1.0}]}"#).unwrap().resolve(&marked,&Request::Ollama("vision".into()));
     assert!(
         wrong.steps[0]
             .snapshot_target
             .as_ref()
             .unwrap()
-            .menu_path
-            .is_empty()
+            .proposal
+            .is_none()
     );
     assert!(plan.steps[1].snapshot_target.is_none());
     let pixels = target.highlighted_rgb();
@@ -226,6 +229,41 @@ fn rejects_truncated_stream_even_when_the_partial_json_looks_complete() {
         Err(ProviderError::Invalid)
     ));
     server.join().unwrap();
+}
+
+#[test]
+fn suggestions_require_a_confident_label_and_one_unambiguous_intent() {
+    for label in [
+        "Send",
+        "Delete",
+        "Pay",
+        "Preview and publish",
+        "Save",
+        "Allow",
+    ] {
+        assert!(proposal(Some(label), 1., None, Some(ControlIntent::Press)).is_none());
+    }
+    assert!(proposal(Some("Allow camera"), 1., None, Some(ControlIntent::Check)).is_none());
+    assert_eq!(
+        proposal(Some("Preview"), 0.85, None, Some(ControlIntent::Press)),
+        Some(Proposal::Press)
+    );
+    assert_eq!(
+        proposal(Some("Word wrap"), 0.9, None, Some(ControlIntent::Uncheck)),
+        Some(Proposal::SetChecked(false))
+    );
+    assert!(proposal(None, 1., None, Some(ControlIntent::Check)).is_none());
+    assert!(proposal(Some("Preview"), 0.84, None, Some(ControlIntent::Press)).is_none());
+    assert!(
+        proposal(
+            Some("File"),
+            1.,
+            Some(vec!["File".into()]),
+            Some(ControlIntent::Press)
+        )
+        .is_none()
+    );
+    assert!(Advice::parse(r#"{"summary":"x","steps":[{"instruction":"x","control_intent":"type","confidence":1}]}"#).is_err());
 }
 
 #[test]
