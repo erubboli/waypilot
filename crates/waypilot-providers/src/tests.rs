@@ -232,6 +232,25 @@ fn rejects_truncated_stream_even_when_the_partial_json_looks_complete() {
 }
 
 #[test]
+fn providers_may_suggest_a_field_but_never_supply_its_contents() {
+    assert_eq!(
+        proposal(Some("Search"), 0.95, None, Some(ControlIntent::Fill)),
+        Some(Proposal::Fill)
+    );
+    for name in [
+        "Password",
+        "Username",
+        "Terminal",
+        "Search and replace",
+        "Email",
+        "Card number",
+    ] {
+        assert!(proposal(Some(name), 1., None, Some(ControlIntent::Fill)).is_none());
+    }
+    assert!(Advice::parse(r#"{"summary":"x","steps":[{"instruction":"x","control_intent":"fill","text":"injected","confidence":1}]}"#).is_err());
+}
+
+#[test]
 fn suggestions_require_a_confident_label_and_one_unambiguous_intent() {
     for label in [
         "Send",

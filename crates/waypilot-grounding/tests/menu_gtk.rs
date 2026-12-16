@@ -59,6 +59,17 @@ def zoom_once(*_):
     clicks.append(1)
 zoom.connect('clicked', zoom_once)
 box.pack_start(zoom, False, False, 0)
+entry = Gtk.Entry()
+entry.get_accessible().set_name('Find')
+entry.connect('activate', lambda *_: os._exit(44))
+def verify_text(field):
+    if field.get_text() != 'café 東京':
+        os._exit(45)
+entry.connect('changed', verify_text)
+box.pack_start(entry, False, False, 0)
+secret = Gtk.Entry(visibility=False)
+secret.get_accessible().set_name('Filter')
+box.pack_start(secret, False, False, 0)
 win.add(box)
 win.show_all()
 Gtk.main()
@@ -88,6 +99,29 @@ Gtk.main()
     };
     let review =
         |name: &str, intent: Proposal| controls::review(&win, &mon, name, &intent, &cancel);
+    assert!(
+        review("Filter", Proposal::Fill).is_none(),
+        "password entry accepted"
+    );
+    let field = || review("Find", Proposal::Fill).expect("empty GTK entry not found");
+    assert_eq!(
+        field().execute(&cancel, || true),
+        controls::Outcome::Stopped
+    );
+    assert_eq!(
+        field().insert("a\nb", &cancel, || true),
+        controls::Outcome::Stopped
+    );
+    let old = field();
+    assert_eq!(
+        field().insert("café 東京", &cancel, || true),
+        controls::Outcome::Inserted(7)
+    );
+    assert!(review("Find", Proposal::Fill).is_none());
+    assert_eq!(
+        old.insert("replacement", &cancel, || true),
+        controls::Outcome::Stopped
+    );
     let mut stale = review("Word wrap", Proposal::SetChecked(true));
     for desired in [true, false] {
         let check = review("Word wrap", Proposal::SetChecked(desired)).unwrap();

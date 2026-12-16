@@ -89,6 +89,7 @@ impl UiState {
         let proposed = target.and_then(|t| t.proposal.as_ref()).map(|p| match p {
             Proposal::Menus(_) => "Review menu navigation",
             Proposal::Press => "Review button",
+            Proposal::Fill => "Review text entry",
             Proposal::SetChecked(_) => "Review checkbox",
         });
         let eligible = self.session.mode() == waypilot_runtime::Mode::Manual
@@ -244,6 +245,16 @@ impl UiState {
                         };
                     if let Some(hit) = &cue {
                         s.dock.avoid_control(&target.monitor, hit.target_bounds);
+                    }
+                    if review.is_some()
+                        && s.targets
+                            .search
+                            .as_ref()
+                            .is_some_and(|s| s.proposal == Some(Proposal::Fill))
+                    {
+                        s.targets
+                            .nav
+                            .prepare_text(s.session.goal().unwrap_or_default());
                     }
                     if let Some(search) = &mut s.targets.search {
                         search.result = Some(cue);
