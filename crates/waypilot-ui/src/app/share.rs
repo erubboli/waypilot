@@ -106,11 +106,15 @@ impl UiState {
             "Preview ↵"
         } else if ask {
             "Ask Ollama ↵"
+        } else if self.pointer_enabled() {
+            "Review ↵"
         } else {
             "Locate ↵"
         });
         self.entry.set_placeholder_text(Some(if ask {
             "Ask about the shared window…"
+        } else if self.pointer_enabled() {
+            "Try “increase zoom to 150%” or a visible label…"
         } else {
             "Locate button, menu, or text on screen…"
         }));
@@ -124,6 +128,28 @@ impl UiState {
     }
 
     pub(super) fn submit_prompt(&mut self, query: &str) {
+        if !self.codex
+            && self.ollama_model.is_none()
+            && matches!(self.share, Share::Active(..))
+            && matches!(
+                waypilot_runtime::LocalRequest::parse(query),
+                waypilot_runtime::LocalRequest::ZoomTo(_)
+                    | waypilot_runtime::LocalRequest::UnsupportedZoom
+            )
+        {
+            self.check_shield();
+            self.session.sharing_started();
+            self.status_notice = Some(
+                if self.pointer.is_some() {
+                    "Zoom is a local task. Stop sharing and select Local pointer to review it."
+                } else {
+                    "Local pointer is unavailable. Window sharing alone cannot authorize input."
+                }
+                .into(),
+            );
+            self.sync_widgets();
+            return;
+        }
         if (!self.codex && self.ollama_model.is_none()) || !matches!(self.share, Share::Active(..))
         {
             return self.execute_grounded_query(query);

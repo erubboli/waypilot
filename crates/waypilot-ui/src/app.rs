@@ -343,6 +343,28 @@ impl UiState {
             return;
         };
 
+        let request = waypilot_runtime::LocalRequest::parse(query);
+        let notice = match request.label(&win.app_id) {
+            Err(reason) => Some(reason.to_owned()),
+            Ok(_)
+                if !self.pointer_enabled()
+                    && !matches!(request, waypilot_runtime::LocalRequest::Locate(_)) =>
+            {
+                let hint = if self.pointer.is_some() {
+                    "Choose Local pointer, then press Enter to review this task. Your request stays in the box. No input sent."
+                } else {
+                    "Local pointer unavailable. Run waypilot doctor or share a window for guidance."
+                };
+                Some(hint.to_owned())
+            }
+            _ => None,
+        };
+        if let Some(message) = notice {
+            self.session.clear_annotations();
+            self.status_notice = Some(message);
+            self.sync_widgets();
+            return;
+        }
         let hud_exclusion = self.dock.exclusion(mon.logical_bounds());
 
         if self.pointer_enabled() {

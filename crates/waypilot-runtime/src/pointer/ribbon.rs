@@ -153,18 +153,24 @@ impl Ribbon {
     pub(super) fn zoom_visible(self) -> bool {
         self.zoom_in.is_some()
     }
-    pub(super) fn zoom_blocker(self) -> &'static str {
+    pub(super) fn zoom_blocker(self, goal: u16) -> &'static str {
         match self.percent {
-            Some(150) => "Wordcraft is already at 150% zoom.",
+            Some(current) if current == goal => {
+                "Wordcraft is already at the requested zoom. No action needed."
+            }
+            Some(current) if current > goal => {
+                "The current zoom is higher than requested. This task only increases zoom."
+            }
             Some(_) => "Start at 100%, 110%, 120%, 130% or 140%, then locate View again.",
             None => {
                 "Cannot read the zoom percentage. Uncover the bottom-right status bar and locate View again."
             }
         }
     }
-    pub(super) fn start(self) -> Option<u16> {
-        self.percent
-            .filter(|p| (100..150).contains(p) && p % 10 == 0)
+    pub(super) fn start(self, goal: u16) -> Option<u16> {
+        self.percent.filter(|p| {
+            crate::LocalRequest::valid_zoom(goal) && (100..goal).contains(p) && p % 10 == 0
+        })
     }
     pub(super) fn bounds(self, step: Step) -> Option<LogicalRect> {
         match step {
@@ -185,9 +191,10 @@ impl Ribbon {
 /// No retries: each successful increase must produce the next exact readout.
 pub(super) fn run(
     mut state: Ribbon,
+    goal: u16,
     mut gesture: impl FnMut(Ribbon, Step) -> Option<Ribbon>,
 ) -> bool {
-    let Some(start) = state.start() else {
+    let Some(start) = state.start(goal) else {
         return false;
     };
     if state.zoom_in.is_none() {
@@ -203,7 +210,7 @@ pub(super) fn run(
         state = open;
     }
     let locked = state;
-    for expected in ((start + 10)..=150).step_by(10) {
+    for expected in ((start + 10)..=goal).step_by(10) {
         let Some(next) = gesture(state, Step::Increase) else {
             return false;
         };
