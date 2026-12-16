@@ -20,6 +20,8 @@ mod tests;
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
     #[error(transparent)]
+    Pointer(#[from] waypilot_hyprland::pointer::Error),
+    #[error(transparent)]
     Grounding(#[from] GroundingError),
     #[error(transparent)]
     Inference(#[from] waypilot_providers::ProviderError),
@@ -41,6 +43,8 @@ mod automation;
 use automation::Automation;
 pub use automation::Mode;
 mod lookup;
+mod pointer;
+pub use pointer::{Gesture, PointerReview};
 mod walkthrough;
 mod watch;
 pub use lookup::LocalLookup;
@@ -96,6 +100,7 @@ fn await_consent(
 
 struct Pending {
     generation: u64,
+    pointer: bool,
     cancel: Cancellation,
     result: mpsc::Receiver<Completion>,
     model: Option<String>,
@@ -125,6 +130,8 @@ pub struct Runtime {
 }
 
 struct LiveTarget {
+    pointer_scope: Option<(WindowInfo, MonitorInfo)>,
+    started: std::time::Instant,
     address: String,
     pid: Option<i32>,
     app_id: String,
@@ -156,11 +163,15 @@ impl Runtime {
     pub fn end_navigation(&mut self) {
         if let Some(token) = self.navigation.take() {
             token.cancel();
+            self.state.mode = waypilot_core::session::OperatingMode::GuidanceOnly;
         }
-        self.state.mode = waypilot_core::session::OperatingMode::GuidanceOnly;
     }
 
     pub fn pause(&mut self) -> bool {
+        if self.pointer_pending() {
+            self.clear_annotations();
+            return true;
+        }
         self.end_navigation();
         self.end_mode();
         self.state.pause()
@@ -220,6 +231,7 @@ impl Runtime {
 
     fn discard_work(&mut self) {
         self.end_navigation();
+        self.state.mode = waypilot_core::session::OperatingMode::GuidanceOnly;
         self.automation = None;
         self.stop_watching();
         self.walk = None;
@@ -461,7 +473,20 @@ impl Runtime {
         monitor: MonitorInfo,
         exclusion: Option<LogicalRect>,
     ) {
+        self.inspect_region(query, window, monitor, exclusion, false);
+    }
+
+    fn inspect_region(
+        &mut self,
+        query: String,
+        window: WindowInfo,
+        monitor: MonitorInfo,
+        exclusion: Option<LogicalRect>,
+        pointer: bool,
+    ) {
         let target = LiveTarget {
+            pointer_scope: pointer.then(|| (window.clone(), monitor.clone())),
+            started: std::time::Instant::now(),
             address: window.address.clone(),
             pid: window.pid,
             app_id: window.app_id.clone(),
@@ -471,7 +496,13 @@ impl Runtime {
             // Let the compositor remove old reticles before acquiring pixels.
             thread::sleep(Duration::from_millis(35));
             cancel.check()?;
-            let snapshot = inspect_live_cancellable(&window, &monitor, exclusion, cancel)?;
+            let snapshot = if pointer {
+                waypilot_grounding::inspect_region_ocr_cancellable(
+                    &window, &monitor, exclusion, cancel,
+                )?
+            } else {
+                inspect_live_cancellable(&window, &monitor, exclusion, cancel)?
+            };
             cancel.check()?;
             Ok(build_grounded_guidance(&query, &snapshot))
         });
@@ -488,6 +519,7 @@ impl Runtime {
         let cancel = Cancellation::default();
         self.pending = Some(Pending {
             generation,
+            pointer: false,
             cancel: cancel.clone(),
             result,
             model: None,
@@ -513,6 +545,9 @@ impl Runtime {
             Err(TryRecvError::Disconnected) => Err(RuntimeError::WorkerExited),
         };
         let generation = pending.generation;
+        if pending.pointer {
+            self.state.mode = waypilot_core::session::OperatingMode::GuidanceOnly;
+        }
         let observed = pending.observed.as_ref().and_then(|rx| rx.try_recv().ok());
         self.pending = None;
         if generation != self.state.generation() || self.state.phase != SessionPhase::Thinking {

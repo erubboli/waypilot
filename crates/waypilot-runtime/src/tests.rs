@@ -7,6 +7,8 @@ fn live_fixture() -> (LiveTarget, WindowInfo) {
         .unwrap();
     (
         LiveTarget {
+            pointer_scope: None,
+            started: std::time::Instant::now(),
             address: win.address.clone(),
             pid: win.pid,
             app_id: win.app_id.clone(),

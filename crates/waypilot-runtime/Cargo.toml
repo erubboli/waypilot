@@ -10,3 +10,4 @@ waypilot-providers = { path = "../waypilot-providers" }
 waypilot-perception = { path = "../waypilot-perception" }
 waypilot-core = { path = "../waypilot-core" }
 waypilot-grounding = { path = "../waypilot-grounding" }
+waypilot-hyprland = { path = "../waypilot-hyprland" }
