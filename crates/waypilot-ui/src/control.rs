@@ -16,6 +16,8 @@ use thiserror::Error;
 pub enum ControlCommand {
     Stop,
     ToggleDemo,
+    ToggleHud,
+    Continue,
     Ping,
 }
 
@@ -83,6 +85,7 @@ pub fn spawn_control_listener() -> Option<Receiver<ControlCommand>> {
                     ControlCommand::Ping => "pong\n",
                     ControlCommand::Stop => "stopped\n",
                     ControlCommand::ToggleDemo => "toggled\n",
+                    ControlCommand::ToggleHud | ControlCommand::Continue => "queued\n",
                 };
                 if !matches!(cmd, ControlCommand::Ping) {
                     let _ = tx.send(cmd);

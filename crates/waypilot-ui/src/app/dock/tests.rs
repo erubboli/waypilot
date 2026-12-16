@@ -72,6 +72,23 @@ fn tuck_clears_the_top_controls_and_restores_the_original_position() {
 }
 
 #[test]
+fn verified_controls_move_the_pill_only_when_covered() {
+    let screen = LogicalRect::new(-1920., 0., 1920., 1080.);
+    let mut dock = Dock::default();
+    let top = LogicalRect::new(900., 80., 60., 30.);
+    assert!(!dock.avoid(screen, (680., 300.), LogicalRect::new(20., 60., 40., 24.)));
+    assert!(dock.avoid(screen, (680., 300.), top));
+    assert!(dock.position().bottom);
+    assert!(!dock.avoid(screen, (680., 300.), top));
+    dock.toggle();
+    let original = dock.expanded;
+    assert!(dock.avoid(screen, (300., 55.), LogicalRect::new(1730., 65., 32., 20.)));
+    assert!(dock.position().bottom);
+    assert_eq!(dock.expanded, original);
+    assert!(!dock.avoid(screen, (300., 55.), LogicalRect::new(0., 0., 1920., 1080.)));
+}
+
+#[test]
 fn exclusion_tracks_the_visible_size_and_the_anchor() {
     let mut dock = Dock::default();
     let screen = LogicalRect::new(-1920., 0., 1920., 1080.);

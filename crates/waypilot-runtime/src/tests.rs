@@ -93,6 +93,33 @@ fn rechecking_shared_window_cancels_ocr_without_reverting_to_region_mode() {
     assert_eq!(runtime.state().phase, SessionPhase::Idle);
 }
 
+#[test]
+fn continuous_permission_ends_on_pause_stop_or_replacement() {
+    for reset in [
+        Runtime::sharing_ended,
+        Runtime::emergency_stop,
+        Runtime::sharing_started,
+        Runtime::clear_annotations,
+    ] {
+        let mut rt = Runtime {
+            automation: Some(Automation::new(Mode::Continuous)),
+            ..Default::default()
+        };
+        reset(&mut rt);
+        assert_eq!(rt.mode(), Mode::Manual);
+    }
+    let mut rt = Runtime::default();
+    rt.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    rt.automation = Some(Automation::new(Mode::Continuous));
+    rt.pause();
+    assert_eq!(rt.mode(), Mode::Manual);
+    rt.automation = Some(Automation::new(Mode::Continuous));
+    rt.apply_shield(ShieldVerdict::Paused {
+        reason: "test".into(),
+    });
+    assert_eq!(rt.mode(), Mode::Manual);
+}
+
 fn pending(runtime: &mut Runtime) -> Cancellation {
     let (tx, rx) = mpsc::channel();
     runtime.start(move |cancel| {
@@ -100,6 +127,45 @@ fn pending(runtime: &mut Runtime) -> Cancellation {
         Ok(synthetic_guidance_plan("", (800., 600.)))
     });
     rx.recv_timeout(Duration::from_secs(2)).unwrap()
+}
+
+#[test]
+fn automatic_handoff_is_single_use_and_assisted_never_approves() {
+    for mode in [Mode::Assisted, Mode::Continuous] {
+        let mut runtime = Runtime::default();
+        let cancel = pending(&mut runtime);
+        let mut lease = Automation::new(mode);
+        assert!(lease.reserve(std::time::Instant::now()));
+        runtime.automation = Some(lease);
+        let (tx, rx) = mpsc::channel();
+        runtime.pending.as_mut().unwrap().approval = Some(tx);
+        assert_eq!(runtime.approve_automatic(), mode == Mode::Continuous);
+        if mode == Mode::Continuous {
+            assert!(rx.try_recv().unwrap().unwrap() > std::time::Instant::now());
+            assert!(!runtime.approve_automatic());
+        } else {
+            assert!(runtime.awaiting_approval());
+            assert!(rx.try_recv().is_err());
+        }
+        runtime.end_mode();
+        assert!(cancel.check().is_err());
+        assert!(runtime.poll().is_none());
+    }
+}
+
+#[test]
+fn new_questions_drop_the_lease_before_frame_loading() {
+    let mut runtime = Runtime {
+        automation: Some(Automation::new(Mode::Continuous)),
+        ..Default::default()
+    };
+    runtime.start_turn(
+        Request::Codex(Default::default()),
+        Prompt::New("New goal".into()),
+        |_, _| Err(RuntimeError::WorkerExited),
+    );
+    assert_eq!(runtime.mode(), Mode::Manual);
+    assert!(!runtime.approve_automatic());
 }
 
 #[test]

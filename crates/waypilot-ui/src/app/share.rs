@@ -82,7 +82,10 @@ impl UiState {
         };
         let active = matches!(self.share, Share::Active(..));
         let ask = (self.codex || self.ollama_model.is_some()) && active;
-        let preview = active && self.codex && self.session.awaiting_approval();
+        let preview = active
+            && self.codex
+            && self.session.mode() != waypilot_runtime::Mode::Continuous
+            && self.session.awaiting_approval();
         self.retake.set_visible(preview);
         self.retake.set_sensitive(!blocked);
         self.cloud_consent.set_visible(preview);

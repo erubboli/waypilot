@@ -196,6 +196,13 @@ impl InferenceProvider for Codex<'_> {
             "--",
             "-",
         ]);
+        // The lease may have expired while the login check was running.
+        if !self
+            .consent
+            .can_transmit_frame("codex", ProviderLocality::CloudExternal)
+        {
+            return Err(ProviderError::Consent);
+        }
         let (success, out, _) = invoke(&mut cmd, prompt.as_bytes(), 120).await?;
         if !success {
             return Err(ProviderError::CodexFailed);

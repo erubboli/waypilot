@@ -69,7 +69,7 @@ target/debug/waypilot gui --provider codex
 
 1. Choose **Share window** and pick a non-sensitive application. Type a question such as “How can I save a copy?”
 2. Press **Preview**. Waypilot prepares one marked snapshot locally. Review the thumbnail and question. The preview expires after 60 seconds.
-3. Click **Send this frame, labels and question to OpenAI once** to submit that observation through the default Codex model. Every new request needs a new preview and approval. **Scan UI** remains local.
+3. Click **Send this frame, labels and question to OpenAI once** to submit that observation through the default Codex model. By default, every request needs a new preview and approval. **Scan UI** remains local.
 
 `Esc` stops sharing and cancels pending work. It cannot recall data already sent. Waypilot uses an ephemeral, read-only Codex invocation with shell tools and web search disabled, and a private temporary directory in `/dev/shm`. It does not read login tokens, switch to API keys or execute returned instructions. Codex runs as a separate application; use a trusted installation and review your account's data controls before sharing. This is a CLI integration, not native OAuth or the Codex app-server.
 
@@ -103,13 +103,21 @@ After the first answer, keep the same window shared. **Next** and **Prev** only 
 
 For example, ask how to export a document. If the first instruction is to open File, click **Watch once**, tuck the HUD, then open the menu. With ChatGPT, restore the HUD when the strip says **REVIEW**. Check the new snapshot and expand the recent instructions before approving. Ollama runs locally without a cloud preview.
 
-The compact strip shows **Watch once** when idle, **Stop watch** while armed, and **Review frame** when the next ChatGPT preview is ready. **SHARING** means the portal is open, not that the watcher is armed. Watch compares a small brightness grid every 350 ms against the last frame the model saw, even if you acted before arming it. It looks for a stable changed area, not proof of a completed step. Watching never approves a cloud request.
+The compact strip shows **Watch once** when idle, **Stop watch** while armed, and **Review frame** when the next ChatGPT preview is ready. **SHARING** means the portal is open, not that the watcher is armed. Watch compares a small brightness grid every 350 ms against the last frame the model saw, even if you acted before arming it. It looks for a stable changed area, not proof of a completed step. Watch once never approves a cloud request.
 
 With ChatGPT, **Continue** opens a local preview even when the change detector sees no difference. Check the frame number and age: the number counts video samples received during this share, not button presses. An unchanged number means no newer sample arrived. A higher number can still show identical content. Waypilot warns about similar views and waits for your approval.
 
 If clicking the HUD closes a menu, choose **Retake in 3s** in the preview, then reopen the menu. This discards the previous approval and replaces the preview without adding a walkthrough step. If a separate dialog never appears in the preview, share that window explicitly. Automatic checks and unreviewed Ollama continuations still require a visible change; choose **I’m stuck** to deliberately reassess the same view.
 
-Waypilot keeps the original goal and up to three recent instructions with feedback in memory for this walkthrough. New requests include only the latest marked frame and label table, never earlier screenshots or target coordinates. Each ChatGPT follow-up needs a new approval. Submitting a new question starts over; editing the goal disables follow-ups until you restore the text or submit it as a new task.
+Waypilot keeps the original goal and up to three recent instructions with feedback in memory for this walkthrough. New requests include only the latest marked frame and label table, never earlier screenshots or target coordinates. Manual and Assisted ChatGPT follow-ups each need a new approval. Submitting a new question starts over; editing the goal disables follow-ups until you restore the text or submit it as a new task.
+
+## Choose how to continue
+
+**Manual** is the default. After the first answer, **Assisted** automatically rearms change detection after each answer, but still waits for your approval on every ChatGPT preview. Ollama can recheck locally with **Continuous**.
+
+**Continuous…** opens a separate confirmation. **Allow 3 automatic OpenAI requests** permits up to three changed frames, their OCR labels, the goal and recent instructions to go to OpenAI through Codex without another preview. The permission applies only to this walkthrough and window share for at most five minutes. Animations and unrelated changes can trigger requests. Do not use this mode on sensitive content. The compact HUD shows **AUTO · CLOUD** and **Stop auto** while active.
+
+Both modes stop after three rechecks, five minutes, a 60-second watch timeout or a failed request. **Stop auto** cancels the current automatic request and returns to manual guidance. Manual navigation, a new question, pausing, a window-close check, the shield or ending the share also disarms automatic requests. **Esc** stops sharing. No mode clicks controls or types for you.
 
 ## Move Waypilot out of the way
 
@@ -121,7 +129,7 @@ On Wayland layer-shell, **Move** (`Ctrl+Shift+M`) cycles between top center, bot
 
 For both ChatGPT and Ollama, the HUD highlights the current step on a **snapshot**, not live video. Teal outlines a label found by OCR. Amber outlines a model estimate. Previous and Next change the highlight without another upload. A step without a validated target has no picture.
 
-For a matched label, Waypilot can also offer **Find “label” in app · title**. Check the named window before pressing it: this is a separate local accessibility search in the focused application, which may differ from the shared window. No screenshot is taken or transmitted. Only one enabled, exact label match in a complete AT-SPI scan gets a three-second click-through ring. Its position comes from the live widget, never from the shared frame. If the app is unsupported or the result is ambiguous, use the snapshot instead.
+For a matched label, Waypilot can also offer **Find “label” in app · title**. Check the named window before pressing it: this is a separate local accessibility search in the focused application, which may differ from the shared window. No screenshot is taken or transmitted. Only one enabled, exact label match in a complete AT-SPI scan gets a three-second click-through ring. Its position comes from the live widget, never from the shared frame. If the app is unsupported or the result is ambiguous, use the snapshot instead. If a verified control is under the HUD on the same output, Waypilot moves to a clear anchor when one is available. It never guesses a desktop position from a portal screenshot.
 
 ## Inspect controls without a screenshot
 
@@ -138,6 +146,12 @@ Region scans and the default `inspect` command combine accessibility information
 ## Searching for text
 
 Type `text "waypilot for the win"` or simply `"waypilot for the win"` to require the whole phrase. Quoted searches ignore case and extra whitespace, but preserve word order, punctuation and words such as `for` and `the`. The phrase can span neighboring OCR boxes on the same line. `"win"` won't match `Window`. Unquoted queries prefer exact labels and phrases before offering possible keyword matches.
+
+## Global shortcuts
+
+Open **?** or **F1** → **Enable global shortcuts…** to request desktop bindings for tuck/restore (`Ctrl+Alt+W`), Continue (`Ctrl+Alt+N`) and emergency stop (`Ctrl+Alt+Esc`). These are preferences, not guaranteed bindings. The panel reports what the portal returns. Disable them from the same panel. No shortcut approves a cloud preview.
+
+Hyprland’s portal may report no key. For a compositor binding of your choice, the equivalent commands are `waypilot toggle-hud`, `waypilot continue` and `waypilot stop`. These commands target the running HUD; Continue does nothing outside a current walkthrough. Waypilot does not change your compositor configuration.
 
 ## Keyboard shortcuts (in-app)
 
