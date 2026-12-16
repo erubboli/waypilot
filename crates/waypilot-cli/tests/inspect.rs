@@ -13,6 +13,30 @@ fn model_mode_cannot_start_demo_or_automatic_capture() {
 }
 
 #[test]
+fn codex_requires_chatgpt_and_excludes_other_capture_modes() {
+    for flag in ["--demo", "--scan", "--ollama=local"] {
+        let status = Command::new(env!("CARGO_BIN_EXE_waypilot"))
+            .args(["gui", "--provider", "codex", flag])
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(status.status.code(), Some(2));
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_waypilot"))
+        .args(["providers", "test", "codex", "--json"])
+        .env_clear()
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("Codex CLI")
+    );
+}
+
+#[test]
 fn conflicting_capture_modes_are_rejected_before_desktop_access() {
     let output = Command::new(env!("CARGO_BIN_EXE_waypilot"))
         .args(["inspect", "--accessibility-only", "--ocr-only"])

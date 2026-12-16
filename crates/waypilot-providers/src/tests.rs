@@ -161,7 +161,7 @@ fn synthetic_window_to_grounded_guidance() {
         elements: marked.elements(),
     };
     let reply = run(&token, api.infer("vision", input, &mut |_| {})).unwrap();
-    let plan = reply.resolve(&marked, "vision");
+    let plan = reply.resolve(&marked, &Request::Ollama("vision".into()));
     assert!(plan.steps[0].rationale.starts_with("Shared frame:"));
     assert!(plan.steps[1].rationale.starts_with("Verbal guidance only"));
     assert!(plan.steps.iter().all(|s| s.annotations.is_empty()));

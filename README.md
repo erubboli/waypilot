@@ -13,7 +13,7 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 | `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
 | `crates/waypilot-perception` | XDG ScreenCast and PipeWire via GStreamer, on-demand `grim` regions and validated RGB frames |
 | `crates/waypilot-grounding` | Read-only AT-SPI2 control discovery, tiled Tesseract OCR, ephemeral cache and label matching |
-| `crates/waypilot-providers` | Local Ollama discovery, streaming vision requests and structured guidance validation |
+| `crates/waypilot-providers` | Local Ollama and opt-in ChatGPT via Codex, with structured guidance validation |
 | `crates/waypilot-runtime` | Headless scan orchestration, cancellation, shield transitions and result delivery for the HUD |
 | `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
 | `crates/waypilot-ui` | GTK4 + `gtk4-layer-shell` compact floating assistant bar + separate click-through annotation overlay canvas dynamically themed from Omarchy |
@@ -53,6 +53,25 @@ While sharing, **Scan UI** or a typed query inspects the latest frame locally. U
 Closing a Hyprland window invalidates the last shared frame and any pending OCR. Since the portal doesn't identify the window by address, Waypilot waits up to one second for fresh video. If none arrives it closes the session. This can also stop a stalled or unusually slow stream when an unrelated window closes.
 
 Choose **Stop sharing** or press `Esc` to revoke the session. After cancellation, failure or revocation, share again or choose **Use region mode** explicitly. The CLI `inspect` command still uses `grim`.
+
+## Ask ChatGPT through Codex (cloud)
+
+Use a recent official Codex CLI signed in with **ChatGPT**, not an API key. This uses your account's Codex allowance and workspace policies. Ollama is not required.
+
+```bash
+cargo build --locked -p waypilot-cli
+codex login  # only if not already signed in with ChatGPT
+target/debug/waypilot providers test codex
+target/debug/waypilot gui --provider codex
+```
+
+`providers test codex` checks login only. To try vision:
+
+1. Choose **Share window** and pick a non-sensitive application. Type a question such as “How can I save a copy?”
+2. Press **Preview**. Waypilot prepares one marked snapshot locally. Review the thumbnail and question. The preview expires after 60 seconds.
+3. Click **Send this frame, labels and question to OpenAI once** to submit that observation through the default Codex model. Every new request needs a new preview and approval. **Scan UI** remains local.
+
+`Esc` stops sharing and cancels pending work. It cannot recall data already sent. Waypilot uses an ephemeral, read-only Codex invocation with shell tools and web search disabled, and a private temporary directory in `/dev/shm`. It does not read login tokens, switch to API keys or execute returned instructions. Codex runs as a separate application; use a trusted installation and review your account's data controls before sharing. This is a CLI integration, not native OAuth or the Codex app-server.
 
 ## Ask a local vision model
 

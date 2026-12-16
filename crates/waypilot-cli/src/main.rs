@@ -28,15 +28,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum ProviderCommand {
-    /// List installed local model names (including text-only models).
+    /// List Codex availability and installed local Ollama model names.
     List,
-    /// Check that an installed model advertises vision support. No image is sent.
+    /// Check Codex ChatGPT login or an Ollama model's vision support. No image is sent.
     Test { model: String },
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect the local Ollama server on 127.0.0.1:11434.
+    /// Inspect Codex and local Ollama availability.
     Providers {
         #[command(subcommand)]
         command: ProviderCommand,
@@ -48,6 +48,9 @@ enum Commands {
         /// Use synthetic offline desktop fixture instead of live Hyprland window capture.
         #[arg(long)]
         demo: bool,
+        /// Enable ChatGPT via the Codex CLI. Each cloud request requires confirmation.
+        #[arg(long, value_parser=["codex"], conflicts_with_all=["demo","show_demo_overlay","ollama"])]
+        provider: Option<String>,
         /// Enable Ask Ollama with a local vision model during explicit window sharing.
         #[arg(long, value_name = "MODEL", conflicts_with_all = ["demo", "show_demo_overlay"])]
         ollama: Option<String>,
@@ -105,13 +108,31 @@ fn main() -> ExitCode {
         Some(Commands::Providers { command, json }) => {
             let api = waypilot_providers::Ollama::default();
             let result = match command {
-                ProviderCommand::List => api.list().map(|models| {
-                    if json {
-                        serde_json::json!({"models":models}).to_string()
+                ProviderCommand::List => {
+                    let codex = waypilot_providers::check_codex().map_or_else(
+                        |e| e.to_string(),
+                        |_| "Signed in with ChatGPT".into(),
+                    );
+                    let (models, error) = match api.list() {
+                        Ok(models) => (models, None),
+                        Err(e) => (vec![], Some(e.to_string())),
+                    };
+                    Ok(if json {
+                        serde_json::json!({"models":models,"ollama_error":error,"codex":codex}).to_string()
                     } else {
-                        models.join("\n")
-                    }
-                }),
+                        let ollama = error.unwrap_or_else(|| models.join(", "));
+                        format!("Codex: {codex}\nOllama: {ollama}")
+                    })
+                },
+                ProviderCommand::Test { model } if model == "codex" => {
+                    waypilot_providers::check_codex().map(|()| {
+                        if json {
+                            serde_json::json!({"provider":"codex","auth":"chatgpt","locality":"cloud"}).to_string()
+                        } else {
+                            "Codex: signed in with ChatGPT (cloud)".into()
+                        }
+                    })
+                }
                 ProviderCommand::Test { model } => api.check(&model).map(|info| {
                     if json {
                         serde_json::json!(info).to_string()
@@ -137,12 +158,14 @@ fn main() -> ExitCode {
         }
         Some(Commands::Gui {
             demo,
+            provider,
             ollama,
             show_demo_overlay,
         }) => {
             let code = run_gui(GuiLaunchOptions {
                 force_demo: demo,
                 ollama_model: ollama,
+                codex: provider.is_some(),
                 auto_start_demo_overlay: show_demo_overlay,
             });
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
