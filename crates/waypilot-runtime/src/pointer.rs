@@ -1,5 +1,6 @@
 //! Virtual input is a separate local region workflow. A portal, imported PNG,
 //! semantic proposal or model response is never authority to move the pointer.
+pub(super) mod ribbon;
 use super::{Cancellation, Completion, LocalLookup, Runtime, SessionPhase, controls};
 use std::time::Duration;
 use waypilot_core::{
@@ -13,6 +14,7 @@ use waypilot_hyprland::pointer::{self, Error};
 
 #[derive(PartialEq)]
 pub struct PointerReview {
+    ribbon: Option<ribbon::Ribbon>,
     target: LocalLookup,
     bounds: LogicalRect,
     generation: u64,
@@ -26,7 +28,87 @@ impl PointerReview {
         )
     }
     pub fn can_click(&self) -> bool {
-        controls::allowed_control(&self.target.label, &Proposal::Press)
+        self.ribbon.is_some() || controls::allowed_control(&self.target.label, &Proposal::Press)
+    }
+    pub fn is_view_tab(&self) -> bool {
+        self.ribbon.is_some() && self.target.label.eq_ignore_ascii_case("View")
+    }
+    pub fn zoom_start(&self) -> Option<u16> {
+        if !self.is_view_tab() {
+            return None;
+        }
+        self.ribbon?.start()
+    }
+    fn zoom(self, cancel: &Cancellation) -> Completion {
+        let initial = self.ribbon.ok_or(Error::Changed)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let area = self.target.window.bounds;
+        let evidence = [
+            LogicalRect::new(area.x, area.y, area.width, 160.),
+            LogicalRect::new(
+                area.x + area.width - 110.,
+                area.y + area.height - 36.,
+                110.,
+                36.,
+            ),
+        ];
+        let mut previous = None;
+        let mut sent = 0;
+        let done = ribbon::run(initial, |before, step| {
+            let bounds = before.bounds(step)?;
+            let mut next = None;
+            let result = pointer::dispatch(
+                &self.target.window,
+                &self.target.monitor,
+                bounds,
+                Gesture::Click,
+                cancel,
+                Some(pointer::TaskStep {
+                    previous,
+                    deadline,
+                    evidence,
+                }),
+                |hud, after| {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    let snapshot = waypilot_grounding::inspect_wordcraft_chrome(
+                        &self.target.window,
+                        &self.target.monitor,
+                        hud,
+                        cancel,
+                    )
+                    .ok()?;
+                    let current = ribbon::observe_locked(&self.target, &snapshot, Some(before))?;
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    if after {
+                        next = Some(current);
+                        Some(true)
+                    } else {
+                        Some(before.unchanged(current))
+                    }
+                },
+            );
+            if !matches!(result, Ok(Some(true))) {
+                return None;
+            }
+            sent += 1;
+            previous = Some(bounds);
+            next
+        });
+        cancel.check()?;
+        let summary = if done {
+            format!("Wordcraft · verified 150% zoom after {sent} clicks")
+        } else {
+            "Stopped · could not verify the next Wordcraft step. Check zoom; no retry.".into()
+        };
+        Ok(GuidancePlan {
+            summary,
+            provider_label: "local/wordcraft".into(),
+            steps: vec![],
+        })
     }
     pub fn bounds(&self) -> LogicalRect {
         self.bounds
@@ -35,6 +117,12 @@ impl PointerReview {
         let snapshot =
             inspect_region_ocr_cancellable(&self.target.window, &self.target.monitor, hud, cancel)
                 .ok()?;
+        if let Some(ribbon) = self.ribbon {
+            return Some(
+                ribbon::observe(&self.target, &snapshot)
+                    .is_some_and(|now| same_label_bounds(ribbon.tab, now.tab)),
+            );
+        }
         let plan = waypilot_grounding::build_grounded_guidance(&self.target.label, &snapshot);
         Some(
             unique_bounds(&plan, &self.target.label)
@@ -48,7 +136,8 @@ impl PointerReview {
             self.bounds,
             gesture,
             cancel,
-            |hud| self.read(cancel, hud),
+            None,
+            |hud, _| self.read(cancel, hud),
         )?;
         cancel.check()?;
         let note = match result {
@@ -133,6 +222,11 @@ impl Runtime {
         }
         let bounds = unique_bounds(self.state.active_plan.as_ref()?, label)?;
         Some(PointerReview {
+            ribbon: live
+                .ribbon
+                .get()
+                .copied()
+                .filter(|r| same_label_bounds(r.tab, bounds)),
             target,
             bounds,
             generation: self.state.generation(),
@@ -153,8 +247,27 @@ impl Runtime {
         {
             return Err(Error::Changed);
         }
+        self.start_pointer(move |cancel| review.perform(gesture, cancel))
+    }
+    pub fn approve_wordcraft_zoom(
+        &mut self,
+        review: PointerReview,
+        context: &DesktopContext,
+        query: &str,
+    ) -> Result<(), Error> {
+        if review.zoom_start().is_none()
+            || self.pointer_review(context, query).as_ref() != Some(&review)
+        {
+            return Err(Error::Changed);
+        }
+        self.start_pointer(move |cancel| review.zoom(cancel))
+    }
+    fn start_pointer(
+        &mut self,
+        job: impl FnOnce(&Cancellation) -> Completion + Send + 'static,
+    ) -> Result<(), Error> {
         let live = self.live_target.take();
-        self.start(move |cancel| review.perform(gesture, cancel));
+        self.start(job);
         if let Some(pending) = &mut self.pending {
             pending.pointer = true;
             self.state.mode = waypilot_core::session::OperatingMode::SupervisedInteraction;
@@ -214,6 +327,7 @@ mod tests {
         rt.show_demo(plan.clone());
         assert!(rt.pointer_review(&context, "Preview").is_none());
         rt.live_target = Some(super::super::LiveTarget {
+            ribbon: Default::default(),
             pointer_scope: None,
             address: win.address.clone(),
             pid: win.pid,

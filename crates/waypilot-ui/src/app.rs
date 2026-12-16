@@ -332,7 +332,7 @@ impl UiState {
 
         let hud_exclusion = self.dock.exclusion(mon.logical_bounds());
 
-        if self.pointer.is_some() {
+        if self.pointer_enabled() {
             self.session
                 .inspect_pointer_region(query.into(), win, mon, hud_exclusion);
         } else {
@@ -443,7 +443,7 @@ impl UiState {
             }
             SessionPhase::Idle => {
                 self.status_dot.add_css_class("wp-dot-idle");
-                self.phase_chip.set_text(if self.pointer.is_some() {
+                self.phase_chip.set_text(if self.pointer_enabled() {
                     "POINTER · LOCAL"
                 } else {
                     "READY"
@@ -527,9 +527,9 @@ impl UiState {
                 show_drawer = true;
                 if self.session.pointer_pending() {
                     self.guidance_summary
-                        .set_text("One approved pointer gesture · local region");
+                        .set_text("Approved pointer task · local region");
                     self.step_detail_label
-                        .set_text("Rechecking the label and focus. Esc cancels pending input.");
+                        .set_text("Checking each target and result. Move the mouse or press Esc here to stop.");
                 } else if self.session.mode() == waypilot_runtime::Mode::Continuous {
                     self.guidance_summary.set_text(if self.codex {
                         "Automatic request · OpenAI via Codex"
@@ -581,9 +581,7 @@ impl UiState {
                         self.step_nav_box
                             .set_visible(self.session.goal().is_none() || plan.steps.len() > 1);
                     } else {
-                        self.step_detail_label.set_text(
-                            "Tip: Click the target chip above (or press Ctrl+Tab) to switch target windows, or refine your search term.",
-                        );
+                        self.step_detail_label.set_text(if plan.provider_label=="local/wordcraft" {"Task ended. No further input is authorized."}else{"Tip: Click the target chip above (or press Ctrl+Tab) to switch target windows, or refine your search term."});
                         self.step_nav_box.set_visible(false);
                     }
                 } else if let Some(notice) = &self.status_notice {
@@ -820,19 +818,12 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     drawer_revealer_box.append(&guidance_summary);
     drawer_revealer_box.append(&step_detail_label);
     let targets = targets::TargetPanel::new(&drawer_revealer_box);
-    let pointer = (options.virtual_pointer
-        && !options.force_demo
-        && options.ollama_model.is_none()
-        && !options.codex
-        && anchored
-        && waypilot_hyprland::pointer::advertised())
-    .then(|| pointer::Panel::new(&drawer_revealer_box));
-    if options.virtual_pointer {
-        let note = gtk4::Label::new(Some(if pointer.is_some() {
-            "Local screen region · overlaps visible · type one exact label to review"
-        } else {
-            "Pointer unavailable · guidance only. Check waypilot doctor."
-        }));
+    let pointer = (!options.force_demo && anchored && waypilot_hyprland::pointer::advertised())
+        .then(|| pointer::Panel::new(&drawer_revealer_box, &body, options.virtual_pointer));
+    if options.virtual_pointer && pointer.is_none() {
+        let note = gtk4::Label::new(Some(
+            "Pointer unavailable · guidance only. Check waypilot doctor.",
+        ));
         note.add_css_class("wp-drawer-detail");
         body.append(&note);
     }
@@ -891,7 +882,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         .build();
     body.append(&cloud_preview);
     let walkthrough = walkthrough::Panel::new(&drawer_revealer_box, &body);
-    let auto = automation::Controls::new(&drawer_revealer_box, options.codex);
+    // When no Ollama model is configured, the only selectable inference
+    // provider is ChatGPT. Its consent card must always name OpenAI.
+    let auto = automation::Controls::new(&drawer_revealer_box, options.ollama_model.is_none());
     let cloud_consent =
         gtk4::Button::with_label("Send this frame, labels and question to OpenAI once");
     cloud_consent.set_visible(false);

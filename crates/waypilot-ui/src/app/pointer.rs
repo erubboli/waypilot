@@ -1,20 +1,44 @@
-//! Explicit region-only pointer controls. No shortcut or model can approve them.
-use super::{Share, UiState};
+//! Region mode, shared guidance and approval are three independent decisions.
+use super::{SessionPhase, Share, UiState};
 use gtk4::prelude::*;
 use std::{cell::RefCell, rc::Rc};
-use waypilot_core::annotations::{Annotation, AnnotationKind};
-use waypilot_runtime::{Gesture, PointerReview};
+use waypilot_core::{
+    annotations::{Annotation, AnnotationKind},
+    session::OperatingMode,
+};
+use waypilot_runtime::{Gesture, Mode, PointerReview};
 
 pub(super) struct Panel {
+    enabled: bool,
+    switch: gtk4::Button,
+    provider: gtk4::Button,
+    note: gtk4::Label,
     card: gtk4::Box,
     description: gtk4::Label,
     click: gtk4::Button,
     up: gtk4::Button,
     down: gtk4::Button,
+    zoom: gtk4::Button,
     review: Option<PointerReview>,
 }
 impl Panel {
-    pub(super) fn new(parent: &gtk4::Box) -> Self {
+    pub(super) fn new(parent: &gtk4::Box, body: &gtk4::Box, enabled: bool) -> Self {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let switch = gtk4::Button::new();
+        switch.add_css_class("wp-ghost-btn");
+        let note = gtk4::Label::builder()
+            .wrap(true)
+            .max_width_chars(48)
+            .xalign(0.)
+            .build();
+        note.add_css_class("wp-drawer-detail");
+        row.append(&switch);
+        let provider = gtk4::Button::new();
+        provider.add_css_class("wp-ghost-btn");
+        provider.set_tooltip_text(Some("Choose guidance for the next share. ChatGPT requires a preview and separate consent before sending anything."));
+        row.append(&provider);
+        row.append(&note);
+        body.append(&row);
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
         let description = gtk4::Label::builder()
             .wrap(true)
@@ -29,32 +53,160 @@ impl Panel {
             button.add_css_class("wp-ghost-btn");
             buttons.append(button);
         }
+        let zoom = gtk4::Button::with_label("Approve View → 150% zoom");
+        zoom.add_css_class("wp-action-btn");
         card.append(&description);
         card.append(&buttons);
+        card.append(&zoom);
         card.set_visible(false);
         parent.append(&card);
         Self {
+            enabled,
+            switch,
+            provider,
+            note,
             card,
             description,
             click,
             up,
             down,
+            zoom,
             review: None,
         }
     }
+    fn modes(
+        &self,
+        sharing: bool,
+        available: bool,
+        codex: Option<bool>,
+        suggestion: Option<String>,
+    ) {
+        self.provider
+            .set_visible(!self.enabled && !sharing && codex.is_some());
+        self.provider.set_label(if codex == Some(true) {
+            "ChatGPT selected · use local OCR"
+        } else {
+            "Use ChatGPT guidance"
+        });
+        self.provider.set_sensitive(available);
+        self.switch.set_sensitive(available);
+        self.switch.set_visible(!sharing || suggestion.is_some());
+        self.note.set_visible(self.enabled || suggestion.is_some());
+        if let Some(label) = suggestion {
+            self.switch
+                .set_label(&format!("Stop sharing · copy “{label}” to Locate"));
+            self.note
+                .set_text("Label only. Switch to Local pointer for a fresh region scan.");
+        } else if self.enabled {
+            self.switch.set_label("Back to guidance");
+            self.note.set_text(
+                "Local pointer · screen regions include overlaps. Locate a label to review.",
+            );
+        } else {
+            self.switch.set_label("Local pointer");
+        }
+    }
+    fn show(&mut self, review: PointerReview) {
+        let mut text = review.description();
+        let start = review.zoom_start();
+        if let Some(percent) = start {
+            text.push_str(&format!("\nOptional task: open View if needed, then Zoom In from {percent}% to 150% in verified 10-point steps. Up to {} clicks · 25 s · no retry. Move mouse to stop.",1+(150-percent)/10));
+        } else if review.is_view_tab() {
+            text.push_str("\nFor the zoom task keep the bottom-right percentage visible (100–140%, multiples of 10).")
+        }
+        self.description.set_text(&text);
+        self.click.set_visible(review.can_click());
+        self.zoom.set_visible(start.is_some());
+        self.review = Some(review);
+        self.card.set_visible(true);
+    }
 }
 impl UiState {
+    pub(super) fn pointer_enabled(&self) -> bool {
+        self.pointer.as_ref().is_some_and(|p| p.enabled)
+    }
     fn pointer_allowed(&self) -> bool {
-        !self.context_stale
+        self.pointer_enabled()
+            && !self.context_stale
             && !self.force_demo
             && matches!(self.share, Share::Region)
             && self.selected_window() == self.context.active_window
     }
+    fn suggested_label(&self) -> Option<String> {
+        let state = self.session.state();
+        if !matches!(self.share, Share::Active(..))
+            || self.session.mode() != Mode::Manual
+            || self.session.watching()
+            || state.phase != SessionPhase::Guiding
+            || state.mode != OperatingMode::GuidanceOnly
+            || self.session.goal() != Some(self.entry.text().as_str())
+        {
+            return None;
+        }
+        let t = state
+            .active_plan
+            .as_ref()?
+            .steps
+            .get(state.current_step_idx)?
+            .snapshot_target
+            .as_ref()?;
+        if t.pointer_hint {
+            t.label.clone()
+        } else {
+            None
+        }
+    }
+    fn can_switch(&self) -> bool {
+        !self.context_stale
+            && !matches!(
+                self.session.state().phase,
+                SessionPhase::Thinking | SessionPhase::ShieldPaused { .. }
+            )
+    }
+    fn change_pointer_mode(&mut self) {
+        self.check_shield();
+        if !self.can_switch() {
+            return;
+        }
+        if self.share.running() {
+            // Copy only a local OCR label. Wait for the portal to close. Neither
+            // this click nor completion of the close starts a region capture.
+            if let Some(label) = self.suggested_label() {
+                self.stop_share();
+                self.entry.set_text(&label);
+            }
+            return;
+        }
+        let enabled = !self.pointer_enabled();
+        self.session.set_screenshot(None);
+        self.screenshot_picture
+            .set_paintable(None::<&gtk4::gdk::Texture>);
+        self.pinned_window_address = None;
+        if let Some(panel) = &mut self.pointer {
+            panel.enabled = enabled;
+        }
+        if enabled {
+            self.share = Share::Region;
+            self.dock.clear_top();
+        } else {
+            self.entry.set_text("");
+        }
+        self.status_notice = None;
+    }
     pub(super) fn render_pointer(&mut self, cues: &mut [Annotation]) {
         let allowed = self.pointer_allowed();
+        let suggestion = self.suggested_label();
+        let available = self.can_switch();
         let Some(panel) = &mut self.pointer else {
             return;
         };
+        self.share_btn.set_visible(!panel.enabled);
+        panel.modes(
+            self.share.running(),
+            available,
+            self.ollama_model.is_none().then_some(self.codex),
+            suggestion,
+        );
         panel.review = None;
         panel.card.set_visible(false);
         panel.description.set_text("");
@@ -79,20 +231,40 @@ impl UiState {
         }
         self.dock.avoid_control(monitor, review.bounds());
         cue.kind = AnnotationKind::ActionPreview;
-        panel.description.set_text(&review.description());
-        panel.click.set_visible(review.can_click());
-        panel.review = Some(review);
-        panel.card.set_visible(true);
+        panel.show(review);
     }
     pub(super) fn connect_pointer(state: &Rc<RefCell<Self>>) {
         let s = state.borrow();
         let Some(panel) = &s.pointer else {
             return;
         };
+        let weak = Rc::downgrade(state);
+        panel.provider.connect_clicked(move |_| {
+            if let Some(st) = weak.upgrade() {
+                let mut s = st.borrow_mut();
+                if !s.share.running()
+                    && !s.pointer_enabled()
+                    && s.ollama_model.is_none()
+                    && s.can_switch()
+                {
+                    s.codex = !s.codex;
+                    s.sync_widgets();
+                }
+            }
+        });
+        let weak = Rc::downgrade(state);
+        panel.switch.connect_clicked(move |_| {
+            if let Some(st) = weak.upgrade() {
+                let mut s = st.borrow_mut();
+                s.change_pointer_mode();
+                s.sync_widgets();
+            }
+        });
         for (button, gesture) in [
-            (&panel.click, Gesture::Click),
-            (&panel.up, Gesture::Up),
-            (&panel.down, Gesture::Down),
+            (&panel.click, Some(Gesture::Click)),
+            (&panel.up, Some(Gesture::Up)),
+            (&panel.down, Some(Gesture::Down)),
+            (&panel.zoom, None),
         ] {
             let weak = Rc::downgrade(state);
             button.connect_clicked(move |_| {
@@ -106,11 +278,13 @@ impl UiState {
                 {
                     let ctx = s.context.clone();
                     let query = s.entry.text();
-                    s.status_notice = s
-                        .session
-                        .approve_pointer(review, &ctx, query.as_str(), gesture)
-                        .err()
-                        .map(|e| e.to_string());
+                    let result = match gesture {
+                        Some(g) => s.session.approve_pointer(review, &ctx, query.as_str(), g),
+                        None => s
+                            .session
+                            .approve_wordcraft_zoom(review, &ctx, query.as_str()),
+                    };
+                    s.status_notice = result.err().map(|e| e.to_string());
                 }
                 s.sync_widgets();
             });
@@ -126,4 +300,27 @@ impl UiState {
             }
         });
     }
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display"]
+fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() {
+    gtk4::init().unwrap();
+    let make = || gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let (drawer, body) = (make(), make());
+    let mut panel = Panel::new(&drawer, &body, false);
+    panel.modes(false, true, Some(false), None);
+    assert!(panel.provider.is_visible() && panel.switch.is_visible());
+    panel.modes(true, true, Some(true), None);
+    assert!(!panel.provider.is_visible() && !panel.switch.is_visible());
+    panel.modes(true, true, Some(true), Some("View".into()));
+    assert!(panel.switch.label().unwrap().contains("View"));
+    assert!(panel.switch.is_visible() && !panel.card.is_visible() && !panel.enabled);
+    panel.modes(false, true, None, None);
+    assert!(!panel.provider.is_visible() && !panel.switch.label().unwrap().contains("View"));
+    panel.enabled = true;
+    panel.modes(false, false, Some(true), None);
+    assert!(
+        !panel.switch.is_sensitive() && !panel.provider.is_visible() && panel.note.is_visible()
+    );
 }
