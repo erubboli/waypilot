@@ -40,8 +40,19 @@ struct Layout {
     bgr: bool,
 }
 
+/// A bounded local change signal, not a capture history. Never sent to a provider.
+pub struct LumaGrid {
+    pub size: (u32, u32),
+    pub samples: [u8; Self::LEN],
+}
+impl LumaGrid {
+    const COLS: usize = 96;
+    const ROWS: usize = 54;
+    pub const LEN: usize = Self::COLS * Self::ROWS;
+}
+
 impl Layout {
-    fn unpack(self, data: &[u8]) -> Result<Frame, StreamError> {
+    fn validate(self, data: &[u8]) -> Result<usize, StreamError> {
         use StreamError::InvalidFrame;
         let (x, y, w, h) = self.crop;
         if w == 0
@@ -59,20 +70,56 @@ impl Layout {
         if len > data.len() {
             return Err(InvalidFrame);
         }
+        Ok(len)
+    }
+
+    fn row(self, data: &[u8], row: u32) -> Result<&[u8], StreamError> {
+        use StreamError::InvalidFrame;
+        let (x, _, w, _) = self.crop;
+        let delta = (row as isize)
+            .checked_mul(self.stride as isize)
+            .ok_or(InvalidFrame)?;
+        let start = self
+            .offset
+            .checked_add_signed(delta)
+            .and_then(|v| v.checked_add(x as usize * 4))
+            .ok_or(InvalidFrame)?;
+        data.get(start..)
+            .and_then(|r| r.get(..w as usize * 4))
+            .ok_or(InvalidFrame)
+    }
+
+    fn grid(self, data: &[u8]) -> Result<LumaGrid, StreamError> {
+        self.validate(data)?;
+        let (_, y, w, h) = self.crop;
+        let mut samples = [0; LumaGrid::LEN];
+        for (i, row) in samples
+            .as_chunks_mut::<{ LumaGrid::COLS }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let offset = (2 * i + 1) * h as usize / (2 * LumaGrid::ROWS);
+            let line = self.row(data, y + offset as u32)?;
+            for (j, sample) in row.iter_mut().enumerate() {
+                let x = (2 * j + 1) * w as usize / (2 * LumaGrid::COLS);
+                let [a, g, b, _] = line.as_chunks::<4>().0[x];
+                *sample = ((u16::from(a) + 2 * u16::from(g) + u16::from(b)) / 4) as u8;
+            }
+        }
+        Ok(LumaGrid {
+            size: (w, h),
+            samples,
+        })
+    }
+
+    fn unpack(self, data: &[u8]) -> Result<Frame, StreamError> {
+        use StreamError::InvalidFrame;
+        let len = self.validate(data)?;
+        let (_, y, w, h) = self.crop;
         let mut rgb = Vec::with_capacity(len / 4 * 3);
         for row in y..y + h {
-            let delta = (row as isize)
-                .checked_mul(self.stride as isize)
-                .ok_or(InvalidFrame)?;
-            let start = self
-                .offset
-                .checked_add_signed(delta)
-                .and_then(|v| v.checked_add(x as usize * 4))
-                .ok_or(InvalidFrame)?;
-            let bytes = data
-                .get(start..)
-                .and_then(|r| r.get(..w as usize * 4))
-                .ok_or(InvalidFrame)?;
+            let bytes = self.row(data, row)?;
             for &[a, g, b, _] in bytes.as_chunks::<4>().0 {
                 if self.bgr {
                     rgb.extend_from_slice(&[b, g, a]);
@@ -91,21 +138,50 @@ pub struct WindowSample(Shared);
 
 impl WindowSample {
     pub fn decode(self) -> Result<Frame, StreamError> {
-        let sample = match &*self.0.lock().map_err(|_| StreamError::Disconnected)? {
-            Slot::Latest(sample) => sample.clone(),
+        self.read_latest(Layout::unpack).map(|(frame, _)| frame)
+    }
+
+    /// Bind the change baseline to the same buffer used for inference, even if
+    /// another PipeWire frame arrives during decoding.
+    pub fn observation(self) -> Result<(Frame, LumaGrid, FrameStamp), StreamError> {
+        let ((frame, grid), stamp) =
+            self.read_latest(|layout, data| Ok((layout.unpack(data)?, layout.grid(data)?)))?;
+        Ok((frame, grid, stamp))
+    }
+
+    /// Sample directly from the mapped buffer without allocating a full RGB frame.
+    pub fn luma_grid(&self) -> Result<LumaGrid, StreamError> {
+        self.read_latest(Layout::grid).map(|(grid, _)| grid)
+    }
+
+    fn read_latest<T>(
+        &self,
+        read: impl FnOnce(Layout, &[u8]) -> Result<T, StreamError>,
+    ) -> Result<(T, FrameStamp), StreamError> {
+        let (sample, stamp) = match &*self.0.lock().map_err(|_| StreamError::Disconnected)? {
+            Slot::Latest(sample, number, at) => (
+                sample.clone(),
+                FrameStamp {
+                    number: *number,
+                    age: at.elapsed(),
+                },
+            ),
             _ => return Err(StreamError::Disconnected),
         };
-        let frame = Self::decode_sample(&sample)?;
+        let frame = Self::decode_sample(&sample, read)?;
         if !matches!(
             *self.0.lock().map_err(|_| StreamError::Disconnected)?,
-            Slot::Latest(_)
+            Slot::Latest(..)
         ) {
             return Err(StreamError::Disconnected);
         }
-        Ok(frame)
+        Ok((frame, stamp))
     }
 
-    fn decode_sample(sample: &gst::Sample) -> Result<Frame, StreamError> {
+    fn decode_sample<T>(
+        sample: &gst::Sample,
+        read: impl FnOnce(Layout, &[u8]) -> Result<T, StreamError>,
+    ) -> Result<T, StreamError> {
         use StreamError::InvalidFrame;
         let info =
             VideoInfo::from_caps(sample.caps().ok_or(InvalidFrame)?).map_err(|_| InvalidFrame)?;
@@ -129,21 +205,30 @@ impl WindowSample {
             .map(|m| m.rect())
             .unwrap_or((0, 0, size.0, size.1));
         let mapped = buffer.map_readable().map_err(|_| InvalidFrame)?;
-        Layout {
-            size,
-            offset,
-            stride,
-            crop,
-            bgr,
-        }
-        .unpack(mapped.as_slice())
+        read(
+            Layout {
+                size,
+                offset,
+                stride,
+                crop,
+                bgr,
+            },
+            mapped.as_slice(),
+        )
     }
+}
+
+/// Local delivery order and age at the moment the sample was selected.
+#[derive(Clone, Copy, Default)]
+pub struct FrameStamp {
+    pub number: u64,
+    pub age: Duration,
 }
 
 enum Slot {
     Waiting,
     Checking(Instant),
-    Latest(gst::Sample),
+    Latest(gst::Sample, u64, Instant),
     Revoked,
 }
 type Shared = Arc<Mutex<Slot>>;
@@ -164,6 +249,9 @@ impl WindowStream {
                 .property("fd", fd.as_raw_fd())
                 .property("path", node.to_string())
                 .property("client-name", "Waypilot")
+                // The latest sample can live across an entire user interaction.
+                // Copy on receipt so the producer can reuse its pool buffer.
+                .property("use-bufferpool", false)
                 .build()
                 .map_err(|_| StreamError::MissingPlugin)?;
             Ok((source, Some(fd)))
@@ -203,7 +291,7 @@ impl WindowStream {
     pub fn snapshot(&self) -> Result<WindowSample, StreamError> {
         match &*self.slot.lock().map_err(|_| StreamError::Disconnected)? {
             Slot::Waiting | Slot::Checking(_) => Err(StreamError::Waiting),
-            Slot::Latest(_) => Ok(WindowSample(self.slot.clone())),
+            Slot::Latest(..) => Ok(WindowSample(self.slot.clone())),
             Slot::Revoked => Err(StreamError::Disconnected),
         }
     }
@@ -249,7 +337,7 @@ fn run(source: gst::Element, slot: &Shared) -> Result<(), StreamError> {
         .set_state(gst::State::Playing)
         .map_err(|_| Disconnected)
         .and_then(|_| pump(&sink, &bus, slot));
-    // Release the retained pool buffer before waiting for pipeline teardown.
+    // Release the latest sample before waiting for pipeline teardown.
     if let Ok(mut state) = slot.lock() {
         *state = Slot::Revoked;
     }
@@ -262,6 +350,7 @@ fn run(source: gst::Element, slot: &Shared) -> Result<(), StreamError> {
 fn pump(sink: &AppSink, bus: &gst::Bus, slot: &Shared) -> Result<(), StreamError> {
     use StreamError::Disconnected;
     let start = Instant::now();
+    let mut number = 0;
     loop {
         if bus
             .pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos])
@@ -284,7 +373,8 @@ fn pump(sink: &AppSink, bus: &gst::Bus, slot: &Shared) -> Result<(), StreamError
             _ => {}
         }
         if let Some(sample) = sample {
-            *state = Slot::Latest(sample);
+            number += 1;
+            *state = Slot::Latest(sample, number, Instant::now());
         }
     }
 }

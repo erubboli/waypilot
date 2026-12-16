@@ -110,7 +110,13 @@ fn approval_is_bound_to_one_preview_and_revoked_on_stop() {
         pending(&mut runtime);
         runtime.pending.as_mut().unwrap().preview = Some(rx);
         runtime.approve_preview(); // No pre-authorization before a preview exists.
-        let worker = thread::spawn(move || await_consent(tx, b"marked"));
+        let worker = thread::spawn(move || {
+            await_consent(
+                tx,
+                b"marked",
+                PreviewInfo::new(FrameStamp::default(), false),
+            )
+        });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             if let Some(bytes) = runtime.take_preview() {
@@ -130,6 +136,135 @@ fn approval_is_bound_to_one_preview_and_revoked_on_stop() {
         assert!(!runtime.awaiting_approval());
         assert_eq!(worker.join().unwrap().is_ok(), approve);
     }
+}
+
+#[test]
+fn automatic_local_followups_never_send_stale_frames() {
+    let mut runtime = Runtime::default();
+    let provider = || Request::Ollama("vision".into());
+    runtime.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    runtime.walk = runtime.prepare(Prompt::New("Export".into()), provider().label());
+    let original = Arc::new(LumaGrid {
+        size: (320, 180),
+        samples: [50; LumaGrid::LEN],
+    });
+    runtime.baseline = Some(original.clone());
+    for feedback in [Feedback::Continue, Feedback::Changed, Feedback::Stuck] {
+        runtime.start_turn(provider(), Prompt::Follow(feedback), move |_, base| {
+            if feedback == Feedback::Stuck {
+                assert!(base.is_none());
+                return Err(RuntimeError::WorkerExited);
+            }
+            let base = base.unwrap();
+            watch::verify(base, base, base)?;
+            panic!("reused a stale frame");
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            assert!(runtime.take_preview().is_none());
+            if let Some(result) = runtime.poll() {
+                break result;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        };
+        if feedback == Feedback::Stuck {
+            assert!(matches!(result, Err(RuntimeError::WorkerExited)));
+        } else {
+            assert!(matches!(result, Err(RuntimeError::Unchanged)));
+        }
+        assert_eq!(runtime.goal(), Some("Export"));
+        assert!(runtime.recent().is_empty());
+        assert!(Arc::ptr_eq(runtime.baseline.as_ref().unwrap(), &original));
+        assert!(!runtime.awaiting_approval());
+    }
+    runtime.sharing_ended();
+    assert!(runtime.baseline.is_none());
+}
+
+#[test]
+#[ignore = "requires English Tesseract"]
+fn followup_prepares_a_new_preview_but_never_inherits_approval() {
+    let mut runtime = Runtime::default();
+    let provider = Request::Codex(Default::default());
+    runtime.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    runtime.walk = runtime.prepare(Prompt::New("Export".into()), provider.label());
+    runtime.next_step();
+    let current = runtime.state.active_plan.as_ref().unwrap().steps[1]
+        .instruction
+        .clone();
+    runtime.baseline = Some(Arc::new(LumaGrid {
+        size: (320, 180),
+        samples: [0; LumaGrid::LEN],
+    }));
+    runtime.start_turn(provider, Prompt::Follow(Feedback::Continue), |_, base| {
+        assert!(
+            base.is_none(),
+            "manual preview must not depend on the watch threshold"
+        );
+        Ok((
+            waypilot_perception::Frame::rgb(320, 180, vec![255; 320 * 180 * 3]).unwrap(),
+            LumaGrid {
+                size: (320, 180),
+                samples: [0; LumaGrid::LEN],
+            },
+            FrameStamp {
+                number: 42,
+                age: Duration::from_secs(3),
+            },
+        ))
+    });
+    assert!(runtime.state.active_plan.is_none());
+    assert_eq!(runtime.goal(), Some("Export"));
+    assert_eq!(runtime.recent()[0].instruction, current);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let png = loop {
+        if let Some(png) = runtime.take_preview() {
+            break png;
+        }
+        assert!(runtime.poll().is_none());
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(png.starts_with(b"\x89PNG"));
+    assert!(runtime.awaiting_approval());
+    let caption = runtime.preview_caption().unwrap();
+    assert!(caption.contains("#42") && caption.contains("similar"));
+    runtime.start_turn(
+        Request::Codex(Default::default()),
+        Prompt::Retake,
+        |_, _| {
+            Ok((
+                waypilot_perception::Frame::rgb(320, 180, vec![0; 320 * 180 * 3]).unwrap(),
+                LumaGrid {
+                    size: (320, 180),
+                    samples: [255; LumaGrid::LEN],
+                },
+                FrameStamp {
+                    number: 55,
+                    age: Duration::ZERO,
+                },
+            ))
+        },
+    );
+    assert!(!runtime.awaiting_approval());
+    assert_eq!(runtime.recent().len(), 1);
+    assert_eq!(runtime.recent()[0].instruction, current);
+    loop {
+        if let Some(next) = runtime.take_preview() {
+            assert_ne!(next, png);
+            break;
+        }
+        assert!(runtime.poll().is_none());
+        assert!(std::time::Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(runtime.preview_caption().unwrap().contains("#55"));
+    assert!(runtime.awaiting_approval());
+    runtime.sharing_ended();
+    assert!(!runtime.awaiting_approval());
+    assert!(runtime.goal().is_none());
+    assert!(runtime.poll().is_none());
 }
 
 #[test]

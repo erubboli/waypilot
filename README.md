@@ -90,6 +90,27 @@ Each question sends one marked PNG (up to 1568 pixels on its longest side), a ta
 
 The HUD shows the validated steps once streaming is complete. Positions are relative to the shared snapshot, not the current desktop. Unknown IDs and confidence below 0.70 produce no position. A valid model box without an ID is labeled as an estimate. After changing menus or windows, ask again for a fresh observation.
 
+## Continue a walkthrough
+
+After the first answer, keep the same window shared. **Next** and **Prev** only browse the current snapshot. To get a new observation, use the controls below the instruction:
+
+| Control | What happens |
+| --- | --- |
+| **Continue** | Check a fresh frame against your original goal after you try the current step. Works even if the answer had only one step. |
+| **I’m stuck** | Reassess the current window and ask for another route or an explanation of what’s missing. |
+| **Watch once** | Before acting, arm a local change detector for up to 60 seconds. A stable visual change triggers one recheck. **Stop watching** cancels it. |
+| **Done** | Forget the walkthrough, clear the prompt and stop sharing. |
+
+For example, ask how to export a document. If the first instruction is to open File, click **Watch once**, tuck the HUD, then open the menu. With ChatGPT, restore the HUD when the strip says **REVIEW**. Check the new snapshot and expand the recent instructions before approving. Ollama runs locally without a cloud preview.
+
+The compact strip shows **Watch once** when idle, **Stop watch** while armed, and **Review frame** when the next ChatGPT preview is ready. **SHARING** means the portal is open, not that the watcher is armed. Watch compares a small brightness grid every 350 ms against the last frame the model saw, even if you acted before arming it. It looks for a stable changed area, not proof of a completed step. Watching never approves a cloud request.
+
+With ChatGPT, **Continue** opens a local preview even when the change detector sees no difference. Check the frame number and age: the number counts video samples received during this share, not button presses. An unchanged number means no newer sample arrived. A higher number can still show identical content. Waypilot warns about similar views and waits for your approval.
+
+If clicking the HUD closes a menu, choose **Retake in 3s** in the preview, then reopen the menu. This discards the previous approval and replaces the preview without adding a walkthrough step. If a separate dialog never appears in the preview, share that window explicitly. Automatic checks and unreviewed Ollama continuations still require a visible change; choose **I’m stuck** to deliberately reassess the same view.
+
+Waypilot keeps the original goal and up to three recent instructions with feedback in memory for this walkthrough. New requests include only the latest marked frame and label table, never earlier screenshots or target coordinates. Each ChatGPT follow-up needs a new approval. Submitting a new question starts over; editing the goal disables follow-ups until you restore the text or submit it as a new task.
+
 ## Move Waypilot out of the way
 
 Click **Tuck** (`Ctrl+M`) to shrink the HUD to a strip in the opposite right corner. Click **Restore** to return to the same step and position. Sharing stays active and **ESC** remains available. Neither action takes a new screenshot or sends another request.

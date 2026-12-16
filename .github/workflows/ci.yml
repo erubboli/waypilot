@@ -34,6 +34,8 @@ jobs:
       - name: Verify marked-frame guidance with a loopback provider
         run: cargo test --locked -p waypilot-providers -- --ignored
         timeout-minutes: 3
+      - name: Verify fresh walkthrough previews without sending frames
+        run: cargo test --locked -p waypilot-runtime followup_prepares -- --ignored
       - name: Smoke test CLI commands
         run: |
           cargo run -p waypilot-cli -- doctor --json

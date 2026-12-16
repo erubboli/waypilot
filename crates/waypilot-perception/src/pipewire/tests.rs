@@ -20,6 +20,10 @@ fn normalizes_padded_and_cropped_rows() {
         ..layout
     };
     assert_eq!(flipped.unpack(&data).unwrap().pixels(), &[6, 5, 4, 3, 2, 1]);
+    let grid = flipped.grid(&data).unwrap();
+    assert_eq!(grid.size, (1, 2));
+    assert!(grid.samples[..LumaGrid::LEN / 2].iter().all(|p| *p == 5));
+    assert!(grid.samples[LumaGrid::LEN / 2..].iter().all(|p| *p == 2));
 }
 
 #[test]
@@ -48,6 +52,7 @@ fn rejects_truncated_or_inconsistent_layout() {
         },
     ] {
         assert!(bad.unpack(&[0; 8]).is_err());
+        assert!(bad.grid(&[0; 8]).is_err());
     }
 }
 
@@ -70,7 +75,16 @@ fn synthetic_source_negotiates_and_revokes_without_a_desktop() {
     };
     assert!(frame.pixels().iter().all(|v| *v >= 250));
     let outstanding = stream.snapshot().unwrap();
+    assert!(
+        outstanding
+            .luma_grid()
+            .unwrap()
+            .samples
+            .iter()
+            .all(|v| *v >= 250)
+    );
     stream.revoke();
+    assert!(outstanding.luma_grid().is_err());
     assert!(stream.snapshot().is_err());
     assert!(matches!(
         outstanding.decode(),
@@ -80,6 +94,37 @@ fn synthetic_source_negotiates_and_revokes_without_a_desktop() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn live_ticket_tracks_a_changed_source_and_decodes_the_same_observation() {
+    gst::init().unwrap();
+    let source = gst::ElementFactory::make("videotestsrc")
+        .property("is-live", true)
+        .property_from_str("pattern", "black")
+        .build()
+        .unwrap();
+    let control = source.clone();
+    let (stream, _finished) = WindowStream::start(move || Ok((source, None)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ticket = loop {
+        if let Ok(sample) = stream.snapshot() {
+            break sample;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(ticket.luma_grid().unwrap().samples.iter().all(|v| *v < 5));
+    control.set_property_from_str("pattern", "white");
+    while ticket.luma_grid().unwrap().samples[0] < 250 {
+        assert!(Instant::now() < deadline, "latest sample did not advance");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (frame, grid, stamp) = ticket.observation().unwrap();
+    assert!(stamp.number >= 2);
+    assert_eq!(grid.size, frame.size());
+    assert!(grid.samples.iter().all(|v| *v >= 250));
+    assert!(frame.pixels().iter().all(|v| *v >= 250));
 }
 
 #[test]

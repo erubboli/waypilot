@@ -38,6 +38,10 @@ fn ask(dir: &Path, grant: &str, token: &Cancellation) -> Result<Advice, Provider
             "",
             Input {
                 question: "export?",
+                history: &[crate::Attempt {
+                    instruction: "File".into(),
+                    feedback: crate::Feedback::Continue,
+                }],
                 png: b"synthetic",
                 elements: &[],
             },
@@ -70,7 +74,9 @@ fn private_frame_and_strict_schema_are_removed_after_request() {
     test "$(stat -c %a .)" = 700
     test -z "${OPENAI_API_KEY-}${CODEX_API_KEY-}"
     grep -q 'anyOf' schema.json
-    grep -q 'export?'
+    prompt=$(cat)
+    printf '%s' "$prompt" | grep -q 'export?'
+    printf '%s' "$prompt" | grep -q '"feedback":"continue"'
     for flag in --ignore-user-config --ephemeral read-only shell_tool --output-schema --image 'forced_login_method="chatgpt"'; do
         case "$*" in *"$flag"*) ;; *) exit 1;; esac
     done

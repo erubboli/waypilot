@@ -81,6 +81,7 @@ pub(super) struct Controls {
     expanded: Vec<gtk4::Widget>,
     wordmark: gtk4::Label,
     tuck: gtk4::Button,
+    pub(super) watch: gtk4::Button,
     move_btn: gtk4::Button,
     anchored: bool,
 }
@@ -99,7 +100,12 @@ impl Controls {
         tuck.set_tooltip_text(Some(
             "Shrink or restore Waypilot without losing this step (Ctrl+M)",
         ));
-        for button in [&move_btn, &tuck] {
+        let watch = gtk4::Button::with_label("Watch once");
+        watch.set_visible(false);
+        watch.set_tooltip_text(Some(
+            "Watch for one change in the shared window. No automatic cloud upload.",
+        ));
+        for button in [&watch, &move_btn, &tuck] {
             button.add_css_class("wp-ghost-btn");
             top.append(button);
         }
@@ -112,6 +118,7 @@ impl Controls {
             expanded,
             wordmark: wordmark.clone(),
             tuck,
+            watch,
             move_btn,
             anchored,
         }
@@ -123,6 +130,17 @@ impl Controls {
         } else {
             "WAYPILOT"
         });
+    }
+
+    pub(super) fn task(&self, ready: bool, enabled: bool, watching: bool, review: bool) {
+        self.watch.set_visible(self.dock.tucked() && ready);
+        self.watch.set_sensitive(enabled || watching);
+        self.watch
+            .set_label(if watching { "Stop watch" } else { "Watch once" });
+        if self.dock.tucked() {
+            self.tuck
+                .set_label(if review { "Review frame" } else { "Restore" });
+        }
     }
 
     pub(super) fn exclusion(&self, screen: LogicalRect) -> Option<LogicalRect> {
@@ -164,6 +182,7 @@ pub(super) fn connect(state: &Rc<RefCell<UiState>>, window: &gtk4::ApplicationWi
                 let mut s = state.borrow_mut();
                 let sharing = s.share.running();
                 s.dock.change(move_only, sharing);
+                s.render_walkthrough();
             }
         });
     }
