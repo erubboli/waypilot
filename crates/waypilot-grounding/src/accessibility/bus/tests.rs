@@ -123,6 +123,11 @@ fn private_registry_selects_only_unique_pid_and_title() {
         assert_eq!(status, Status::Ready);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text.as_untrusted(), "Settings");
+        assert_eq!(
+            super::super::unique_control(status, &hits, "Settings"),
+            Some(waypilot_core::context::LogicalRect::new(49., 88., 32., 32.))
+        );
+        assert!(super::super::unique_control(status, &hits, "private").is_none());
         let meta = hits[0].semantic.as_ref().unwrap();
         assert!(meta.enabled && meta.focused);
         assert_eq!(

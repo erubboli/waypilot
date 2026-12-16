@@ -1,0 +1,191 @@
+use super::{SessionPhase, Share, UiState, query_live_desktop_context, truncate_str};
+use gtk4::{gdk, gio, glib, prelude::*};
+use std::{cell::RefCell, rc::Rc, time::Duration};
+use waypilot_core::{annotations::Annotation, worker::Cancellation};
+use waypilot_runtime::LocalLookup;
+
+pub(super) struct TargetPanel {
+    picture: gtk4::Picture,
+    find: gtk4::Button,
+    step: Option<(u64, usize)>,
+    search: Option<Search>,
+}
+
+struct Search {
+    target: LocalLookup,
+    cancel: Cancellation,
+    result: Option<Option<Annotation>>,
+}
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl TargetPanel {
+    pub(super) fn new(parent: &gtk4::Box) -> Self {
+        let picture = gtk4::Picture::builder()
+            .can_shrink(true)
+            .visible(false)
+            .build();
+        picture.set_tooltip_text(Some(
+            "Shared snapshot, not live video. Teal: matched label. Amber: estimated region.",
+        ));
+        let find = gtk4::Button::new();
+        find.set_visible(false);
+        find.set_tooltip_text(Some("Search the named app locally using accessibility only. This does not identify the shared window or send another frame."));
+        parent.append(&picture);
+        parent.append(&find);
+        Self {
+            picture,
+            find,
+            step: None,
+            search: None,
+        }
+    }
+}
+
+impl UiState {
+    fn local_lookup(&self) -> Option<LocalLookup> {
+        let state = self.session.state();
+        if self.context_stale
+            || state.phase != SessionPhase::Guiding
+            || !matches!(self.share, Share::Active(..))
+        {
+            return None;
+        }
+        let step = state
+            .active_plan
+            .as_ref()?
+            .steps
+            .get(state.current_step_idx)?;
+        LocalLookup::new(
+            &self.context,
+            step.snapshot_target.as_ref()?.label.as_deref()?,
+        )
+    }
+
+    pub(super) fn render_targets(&mut self) -> Option<Annotation> {
+        let lookup = self.local_lookup();
+        let state = self.session.state();
+        let target = state
+            .active_plan
+            .as_ref()
+            .filter(|_| {
+                state.phase == SessionPhase::Guiding && matches!(self.share, Share::Active(..))
+            })
+            .and_then(|plan| plan.steps.get(state.current_step_idx))
+            .and_then(|step| step.snapshot_target.as_ref());
+        let key = target.map(|_| (state.generation(), state.current_step_idx));
+        let panel = &mut self.targets;
+        if panel.step != key {
+            panel.step = key;
+            panel.search = None;
+            panel.picture.set_visible(target.is_some());
+            if let Some(target) = target {
+                let (w, h) = target.size();
+                let bytes = glib::Bytes::from_owned(target.highlighted_rgb());
+                let texture = gdk::MemoryTexture::new(
+                    w as i32,
+                    h as i32,
+                    gdk::MemoryFormat::R8g8b8,
+                    &bytes,
+                    3 * w as usize,
+                );
+                panel.picture.set_paintable(Some(&texture));
+            } else {
+                panel.picture.set_paintable(None::<&gdk::Texture>);
+            }
+        }
+        if panel.search.as_ref().map(|s| &s.target) != lookup.as_ref() {
+            panel.search = None;
+        }
+        panel.find.set_visible(lookup.is_some());
+        let target = lookup?;
+        let action = format!(
+            "Find “{}” in {} · {}",
+            truncate_str(&target.label, 24),
+            truncate_str(&target.window.app_id, 22),
+            truncate_str(&target.window.title, 25)
+        );
+        let Some(search) = &panel.search else {
+            panel.find.set_label(&action);
+            panel.find.set_sensitive(true);
+            return None;
+        };
+        panel.find.set_sensitive(false);
+        match &search.result {
+            None => panel
+                .find
+                .set_label("Checking accessible controls locally…"),
+            Some(None) => panel
+                .find
+                .set_label("No unique accessible match · snapshot only"),
+            Some(Some(cue)) => {
+                panel
+                    .find
+                    .set_label("Local accessibility match · highlighted for 3 seconds");
+                return Some(cue.clone());
+            }
+        }
+        None
+    }
+
+    pub(super) fn connect_lookup(state: &Rc<RefCell<Self>>) {
+        let weak = Rc::downgrade(state);
+        state.borrow().targets.find.connect_clicked(move |_| {
+            let Some(state) = weak.upgrade() else { return };
+            let mut s = state.borrow_mut();
+            s.check_shield();
+            let Some(target) = s.local_lookup() else {
+                return;
+            };
+            let cancel = Cancellation::default();
+            s.targets.search = Some(Search {
+                target: target.clone(),
+                cancel: cancel.clone(),
+                result: None,
+            });
+            s.sync_widgets();
+            let weak = weak.clone();
+            glib::spawn_future_local(async move {
+                let worker = cancel.clone();
+                let result = gio::spawn_blocking(move || {
+                    let current =
+                        || LocalLookup::new(&query_live_desktop_context().ok()?, &target.label);
+                    if current().as_ref() != Some(&target) {
+                        return None;
+                    }
+                    let cue = target.search(&worker)?;
+                    (current().as_ref() == Some(&target)).then_some(cue)
+                })
+                .await
+                .ok()
+                .flatten();
+                {
+                    let Some(state) = weak.upgrade() else { return };
+                    let mut s = state.borrow_mut();
+                    if cancel.check().is_err() {
+                        return;
+                    }
+                    let Some(target) = s.local_lookup() else {
+                        return;
+                    };
+                    let cue = result.filter(|_| s.overlay.pin_to_monitor(&target.monitor.name));
+                    if let Some(search) = &mut s.targets.search {
+                        search.result = Some(cue);
+                    }
+                    s.sync_widgets();
+                }
+                glib::timeout_future(Duration::from_secs(3)).await;
+                if cancel.check().is_ok()
+                    && let Some(state) = weak.upgrade()
+                {
+                    let mut s = state.borrow_mut();
+                    s.targets.search = None;
+                    s.sync_widgets();
+                }
+            });
+        });
+    }
+}

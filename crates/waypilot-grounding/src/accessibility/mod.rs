@@ -109,6 +109,34 @@ pub(crate) fn discover(
     }
 }
 
+/// Independent local label search. No video, model coordinates or OCR fallback.
+pub fn locate_control(
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+    label: &str,
+    cancel: &Cancellation,
+) -> Option<LogicalRect> {
+    let scan = discover(window, monitor, None, cancel);
+    cancel.check().ok()?;
+    unique_control(scan.report.status, &scan.elements, label)
+}
+
+fn unique_control(
+    status: Status,
+    controls: &[GroundedElement],
+    label: &str,
+) -> Option<LogicalRect> {
+    let label = label.trim();
+    if status != Status::Ready || label.is_empty() {
+        return None;
+    }
+    let mut matches = controls
+        .iter()
+        .filter(|el| el.text.as_untrusted().trim().eq_ignore_ascii_case(label));
+    let el = matches.next()?;
+    (matches.next().is_none() && el.semantic.as_ref()?.enabled).then_some(el.overlay_bounds)
+}
+
 fn interactive(role: Role) -> bool {
     matches!(
         role,

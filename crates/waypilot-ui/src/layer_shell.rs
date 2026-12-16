@@ -110,12 +110,12 @@ pub fn set_keyboard_mode(window: &impl IsA<gtk4::Window>, mode: KeyboardMode) {
 }
 
 /// Pins a layer-shell window to the GDK output matching Hyprland's connector name (e.g. `DP-1`, `eDP-1`).
-pub fn bind_to_connector(window: &impl IsA<gtk4::Window>, connector_name: &str) {
+pub fn bind_to_connector(window: &impl IsA<gtk4::Window>, connector_name: &str) -> bool {
     if !is_supported() || connector_name.is_empty() {
-        return;
+        return false;
     }
     let Some(display) = gdk::Display::default() else {
-        return;
+        return false;
     };
     let monitors = display.monitors();
     for idx in 0..monitors.n_items() {
@@ -129,7 +129,8 @@ pub fn bind_to_connector(window: &impl IsA<gtk4::Window>, connector_name: &str) 
             unsafe {
                 gtk_layer_set_monitor(win_ptr, mon_ptr);
             }
-            return;
+            return true;
         }
     }
+    false
 }

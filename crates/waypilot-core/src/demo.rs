@@ -63,6 +63,7 @@ pub fn synthetic_guidance_plan(question: &str, monitor_size: (f64, f64)) -> Guid
         steps: vec![
             GuidanceStep {
                 index: 1,
+                snapshot_target: None,
                 instruction: "Open the File menu in the top-left application toolbar.".into(),
                 rationale:
                     "Export actions live under File -> Export As (Shift+Ctrl+E) rather than Save."
@@ -88,6 +89,7 @@ pub fn synthetic_guidance_plan(question: &str, monitor_size: (f64, f64)) -> Guid
             },
             GuidanceStep {
                 index: 2,
+                snapshot_target: None,
                 instruction: "Choose 'Export As…' and set the filename extension to `.png`.".into(),
                 rationale: "Appending `.png` selects the lossless PNG encoder automatically."
                     .into(),
@@ -110,6 +112,7 @@ pub fn synthetic_guidance_plan(question: &str, monitor_size: (f64, f64)) -> Guid
             },
             GuidanceStep {
                 index: 3,
+                snapshot_target: None,
                 instruction: "Confirm Export in the bottom-right dialog action bar.".into(),
                 rationale:
                     "Waypilot stays in Guidance-Only mode; you stay in control of the final save."

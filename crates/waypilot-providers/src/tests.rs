@@ -165,6 +165,16 @@ fn synthetic_window_to_grounded_guidance() {
     assert!(plan.steps[0].rationale.starts_with("Shared frame:"));
     assert!(plan.steps[1].rationale.starts_with("Verbal guidance only"));
     assert!(plan.steps.iter().all(|s| s.annotations.is_empty()));
+    let target = plan.steps[0].snapshot_target.as_ref().unwrap();
+    assert_eq!(target.label.as_deref(), Some("EXPORT"));
+    assert!(plan.steps[1].snapshot_target.is_none());
+    let pixels = target.highlighted_rgb();
+    assert!(pixels.as_chunks::<3>().0.contains(&[0, 255, 210]));
+    assert!(
+        !serde_json::to_string(&plan)
+            .unwrap()
+            .contains("snapshot_target")
+    );
     let requests = server.join().unwrap();
     let message = &requests[2].1["messages"][1];
     assert!(message["images"][0].as_str().unwrap().starts_with("iVBOR"));

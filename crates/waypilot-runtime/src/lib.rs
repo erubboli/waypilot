@@ -31,6 +31,8 @@ impl From<waypilot_core::worker::WorkerError> for RuntimeError {
     }
 }
 
+mod lookup;
+pub use lookup::LocalLookup;
 pub use waypilot_providers::Request;
 
 type Completion = Result<GuidancePlan, RuntimeError>;

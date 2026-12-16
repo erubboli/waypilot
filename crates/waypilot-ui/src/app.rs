@@ -1,4 +1,5 @@
 mod share;
+mod targets;
 use share::Share;
 use std::cell::RefCell;
 use std::fs;
@@ -89,6 +90,7 @@ struct UiState {
     guidance_summary: gtk4::Label,
     step_detail_label: gtk4::Label,
     step_nav_box: gtk4::Box,
+    targets: targets::TargetPanel,
     step_counter_label: gtk4::Label,
     screenshot_box: gtk4::Box,
     screenshot_picture: gtk4::Picture,
@@ -524,7 +526,10 @@ impl UiState {
         }
 
         // 5. Update 100% click-through reticle overlay
-        let active_anns = session.current_annotations().to_vec();
+        let mut active_anns = session.current_annotations().to_vec();
+        if let Some(cue) = self.render_targets() {
+            active_anns.push(cue);
+        }
         self.overlay.set_annotations(active_anns);
     }
 }
@@ -711,6 +716,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     drawer_revealer_box.append(&divider);
     drawer_revealer_box.append(&guidance_summary);
     drawer_revealer_box.append(&step_detail_label);
+    let targets = targets::TargetPanel::new(&drawer_revealer_box);
     drawer_revealer_box.append(&step_nav_box);
     let pause_btn = gtk4::Button::with_label("Pause");
     pause_btn.add_css_class("wp-ghost-btn");
@@ -801,6 +807,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         guidance_summary,
         step_detail_label,
         step_nav_box,
+        targets,
         step_counter_label,
         screenshot_box,
         screenshot_picture,
@@ -808,6 +815,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         shortcuts_box,
     }));
 
+    UiState::connect_lookup(&state);
     state.borrow_mut().check_shield();
     state.borrow_mut().sync_widgets();
     let st = Rc::clone(&state);

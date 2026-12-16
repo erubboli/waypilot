@@ -140,6 +140,8 @@ impl Advice {
                     instruction: step.instruction,
                     rationale,
                     annotations: vec![],
+                    snapshot_target: bounds
+                        .map(|rect| frame.highlight(rect, step.target_element_id)),
                 }
             })
             .collect();

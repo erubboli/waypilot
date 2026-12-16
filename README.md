@@ -90,6 +90,12 @@ Each question sends one marked PNG (up to 1568 pixels on its longest side), a ta
 
 The HUD shows the validated steps once streaming is complete. Positions are relative to the shared snapshot, not the current desktop. Unknown IDs and confidence below 0.70 produce no position. A valid model box without an ID is labeled as an estimate. After changing menus or windows, ask again for a fresh observation.
 
+## Find the suggested control
+
+For both ChatGPT and Ollama, the HUD highlights the current step on a **snapshot**, not live video. Teal outlines a label found by OCR. Amber outlines a model estimate. Previous and Next change the highlight without another upload. A step without a validated target has no picture.
+
+For a matched label, Waypilot can also offer **Find “label” in app · title**. Check the named window before pressing it: this is a separate local accessibility search in the focused application, which may differ from the shared window. No screenshot is taken or transmitted. Only one enabled, exact label match in a complete AT-SPI scan gets a three-second click-through ring. Its position comes from the live widget, never from the shared frame. If the app is unsupported or the result is ambiguous, use the snapshot instead.
+
 ## Inspect controls without a screenshot
 
 Build with `cargo build -p waypilot-cli`, then run the following and focus a non-sensitive test application before the delay expires:
@@ -100,7 +106,7 @@ sleep 3; target/debug/waypilot inspect --accessibility-only --query Settings --j
 
 `--accessibility-only` never starts `grim` or Tesseract. The JSON includes `snapshot.accessibility` (status, control count and elapsed time) and a `semantic` object on accessible controls. It can include private labels and descriptions; review before sharing. The inspector requires a unique top-level window with the same process ID and title, ignores password subtrees, and never calls text-content, value or action methods.
 
-Region scans and the default `inspect` command combine accessibility information with OCR. Matching labels with overlapping bounds use the widget bounds and set `semantic.ocr_confirmed`. Without a usable tree, OCR still works. Pass `--ocr-only` to skip AT-SPI2. Portal streams, local screenshots and demos never query the desktop accessibility tree.
+Region scans and the default `inspect` command combine accessibility information with OCR. Matching labels with overlapping bounds use the widget bounds and set `semantic.ocr_confirmed`. Without a usable tree, OCR still works. Pass `--ocr-only` to skip AT-SPI2. Processing a portal frame, local screenshot or demo never queries the desktop accessibility tree. The separate **Find** button explicitly starts a local lookup by name.
 
 ## Searching for text
 

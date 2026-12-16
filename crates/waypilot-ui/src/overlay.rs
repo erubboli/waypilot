@@ -93,8 +93,8 @@ impl AnnotationOverlay {
         }
     }
 
-    pub fn pin_to_monitor(&self, connector_name: &str) {
-        layer_shell::bind_to_connector(&self.window, connector_name);
+    pub fn pin_to_monitor(&self, connector_name: &str) -> bool {
+        layer_shell::bind_to_connector(&self.window, connector_name)
     }
 
     pub fn set_annotations(&self, next: Vec<Annotation>) {
