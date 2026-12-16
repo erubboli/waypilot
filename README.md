@@ -157,6 +157,16 @@ The field must have a unique matching accessible name, a single-line editable ro
 
 Text typed only in the approval card is not included in the provider request. **The original question and later screenshots may contain the text**, and some applications search as soon as text changes. Do not use this for secrets or personal data.
 
+## Choose an option or scroll
+
+In **Manual** mode, try `Set Zoom to "150%"` with a named native dropdown in view. Choose **Review selection**, check the highlighted widget and current value, then choose a different value and press **Select once**. The options come from the focused application through AT-SPI, not a model-supplied index. A single quoted value in your question is preselected only if it matches an option exactly. Otherwise the first row is a placeholder.
+
+Supported display controls include Zoom, Sort by, Layout, Orientation and Font size. The widget must expose one current selection and 2–64 distinct, enabled options. Editable combos, multi-select lists, unnamed controls and ambiguous choices stay guidance-only.
+
+During a shared Manual walkthrough, **Scroll in app…** works independently of model targeting. Check the foreground window and highlighted vertical scrollbar, choose **Up** or **Down**, then **Scroll once**. This moves by up to three native increments, bounded by the scrollbar’s limits. Multiple visible vertical scrollbars, hidden overlay scrollbars and missing accessibility values prevent dispatch. Waypilot checks the new position without issuing a second scroll. Use **Continue** to refresh the shared snapshot.
+
+Both reviews expire after 18 seconds. The app, options or initial position must still match when you approve. Neither operation uses pointer injection, captures an extra screenshot or sends choices to a provider. The foreground app can differ from the shared window; check the name before approving.
+
 ## Inspect controls without a screenshot
 
 Build with `cargo build -p waypilot-cli`, then run the following and focus a non-sensitive test application before the delay expires:

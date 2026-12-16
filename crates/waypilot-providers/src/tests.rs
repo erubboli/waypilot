@@ -232,6 +232,23 @@ fn rejects_truncated_stream_even_when_the_partial_json_looks_complete() {
 }
 
 #[test]
+fn selection_requires_a_known_label_and_never_accepts_a_model_index() {
+    assert_eq!(
+        proposal(Some("Sort by"), 0.95, None, Some(ControlIntent::Select)),
+        Some(Proposal::Select)
+    );
+    for label in [
+        "Payment method",
+        "Permissions",
+        "Delete",
+        "Vertical scrollbar",
+    ] {
+        assert!(proposal(Some(label), 1., None, Some(ControlIntent::Select)).is_none());
+    }
+    assert!(Advice::parse(r#"{"summary":"x","steps":[{"instruction":"x","control_intent":"select","index":2,"confidence":1}]}"#).is_err());
+}
+
+#[test]
 fn providers_may_suggest_a_field_but_never_supply_its_contents() {
     assert_eq!(
         proposal(Some("Search"), 0.95, None, Some(ControlIntent::Fill)),

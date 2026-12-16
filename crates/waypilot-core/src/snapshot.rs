@@ -53,6 +53,10 @@ pub enum Proposal {
     Menus(Vec<String>),
     Press,
     SetChecked(bool),
+    /// The user selects a value from the live native widget, not from a model.
+    Select,
+    /// Local-only request for the unique visible vertical scrollbar.
+    Scroll,
     /// Only the field is proposed. Its value comes from the local approval card.
     Fill,
 }

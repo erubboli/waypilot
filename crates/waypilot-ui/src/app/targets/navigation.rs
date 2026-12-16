@@ -12,6 +12,7 @@ pub(super) struct Controls {
     card: gtk4::Box,
     text: gtk4::Label,
     input: gtk4::Entry,
+    choice: gtk4::DropDown,
     approve: gtk4::Button,
     skip: gtk4::Button,
 }
@@ -42,12 +43,20 @@ impl Controls {
         input.connect_changed(move |entry| {
             button.set_sensitive(controls::valid_input(entry.text().as_str()))
         });
+        let choice = gtk4::DropDown::from_strings(&[]);
+        choice.set_visible(false);
+        let button = approve.clone();
+        choice.connect_selected_notify(move |dropdown| {
+            button.set_sensitive(dropdown.selected() != 0 && dropdown.selected_item().is_some())
+        });
+        card.append(&choice);
         card.append(&row);
         card.set_visible(false);
         parent.append(&card);
         Self {
             card,
             input,
+            choice,
             text,
             approve,
             skip,
@@ -56,7 +65,38 @@ impl Controls {
     pub(super) fn prepare_text(&self, goal: &str) {
         self.input.set_text(quoted_value(goal).unwrap_or_default());
     }
+    pub(super) fn prepare_choices(&self, options: &[&str], goal: &str) {
+        // GtkDropDown autoselects its first row, even when asked to clear it.
+        // Keep that row inert so opening a review never chooses a real value.
+        let rows = gtk4::StringList::new(&["Choose an option…"]);
+        rows.splice(1, 0, options);
+        self.choice.set_model(Some(&rows));
+        let selected =
+            quoted_value(goal).and_then(|literal| options.iter().position(|s| *s == literal));
+        self.choice
+            .set_selected(selected.map_or(0, |i| i as u32 + 1));
+        self.approve.set_sensitive(self.chosen().is_some());
+    }
+    fn chosen(&self) -> Option<String> {
+        if self.choice.selected() == 0 {
+            return None;
+        }
+        self.choice
+            .selected_item()?
+            .downcast::<gtk4::StringObject>()
+            .ok()
+            .map(|s| s.string().to_string())
+    }
     pub(super) fn render(&self, search: Option<&Search>) {
+        let choosing = search.is_some_and(|s| {
+            s.review.is_some()
+                && !s.running
+                && matches!(s.proposal, Some(Proposal::Select | Proposal::Scroll))
+        });
+        self.choice.set_visible(choosing);
+        if !choosing && self.choice.model().is_some() {
+            self.choice.set_model(None::<&gtk4::StringList>);
+        }
         let filling = search.is_some_and(|s| {
             s.review.is_some() && !s.running && s.proposal == Some(Proposal::Fill)
         });
@@ -64,8 +104,10 @@ impl Controls {
         if !filling && !self.input.text().is_empty() {
             self.input.set_text("");
         }
-        self.approve
-            .set_sensitive(!filling || controls::valid_input(self.input.text().as_str()));
+        self.approve.set_sensitive(
+            (!filling || controls::valid_input(self.input.text().as_str()))
+                && (!choosing || self.chosen().is_some()),
+        );
         let Some(search) = search.filter(|s| s.review.is_some() || s.running) else {
             self.card.set_visible(false);
             self.text.set_text("");
@@ -82,6 +124,21 @@ impl Controls {
                 "Open menus once",
             ),
             Some(Proposal::Press) => (format!("Press “{label}” once."), "Press button once"),
+            Some(Proposal::Select) => {
+                let current = search
+                    .review
+                    .as_ref()
+                    .and_then(controls::Review::current_choice)
+                    .unwrap_or("checking…");
+                (
+                    format!("“{label}” · Current: {current}. Choose a replacement from the app."),
+                    "Select once",
+                )
+            }
+            Some(Proposal::Scroll) => (
+                "Move the highlighted scrollbar up to three increments. Choose a direction.".into(),
+                "Scroll once",
+            ),
             Some(Proposal::Fill) => (
                 format!(
                     "Insert into empty “{label}” without pressing Enter. The app may search as you type. Do not enter secrets."
@@ -164,18 +221,22 @@ fn execute(
                 == Some(&target.window)
     };
     match value {
+        Some(choice) if !review.options().is_empty() => review.choose(&choice, &cancel, guard),
         Some(text) => review.insert(&text, &cancel, guard),
         None => review.execute(&cancel, guard),
     }
 }
 
 impl UiState {
-    pub(super) fn control_proposal(&self) -> Option<Proposal> {
+    pub(super) fn control_proposal(&self, scroll: bool) -> Option<Proposal> {
         if self.session.mode() != Mode::Manual
             || self.session.watching()
             || self.session.goal() != Some(self.entry.text().as_str())
         {
             return None;
+        }
+        if scroll {
+            return Some(Proposal::Scroll);
         }
         let state = self.session.state();
         state
@@ -212,11 +273,12 @@ impl UiState {
             };
             let mut s = state.borrow_mut();
             s.check_shield();
-            let Some(target) = s.local_lookup() else {
+            let scroll=s.targets.search.as_ref().is_some_and(|search|search.proposal==Some(Proposal::Scroll));
+            let Some(target) = s.local_lookup(scroll) else {
                 s.cancel_navigation();
                 return;
             };
-            let proposal = s.control_proposal();
+            let proposal = s.control_proposal(scroll);
             if proposal.is_none()
                 || !s.targets.search.as_ref().is_some_and(|search| {
                     search.target == target && search.proposal == proposal && search.review.is_some()
@@ -229,6 +291,9 @@ impl UiState {
                 let text=s.targets.nav.input.text();
                 if !controls::valid_input(text.as_str()){return;}
                 Some(text.to_string())
+            }else if matches!(proposal,Some(Proposal::Select|Proposal::Scroll)){
+                let Some(selected)=s.targets.nav.chosen() else{return;};
+                Some(selected)
             }else{None};
             let Some(search) = s.targets.search.as_mut() else {
                 return;
@@ -259,6 +324,8 @@ impl UiState {
                 s.targets.search = None;
                 s.session.end_navigation();
                 s.status_notice = Some(match outcome {
+                    controls::Outcome::Selected=>"Verified the new selection in the application.".into(),
+                    controls::Outcome::Scrolled=>"Verified the new scroll position. Use Continue to inspect the new view.".into(),
                     controls::Outcome::Inserted(count)=>format!("The field now reports {count} characters. No Enter key was sent."),
                     controls::Outcome::Checked(value)=>format!("Verified: checkbox is {}.",if value {"checked"} else {"unchecked"}),
                     controls::Outcome::ButtonChanged=>"Pressed once. The button is now disabled. Use Continue to check the result.".into(),
@@ -296,6 +363,25 @@ fn local_text_card_disables_invalid_values_and_clears_dismissed_input() {
     assert!(ui.approve.is_sensitive());
     ui.render(None);
     assert!(ui.input.text().is_empty());
+    assert!(!ui.card.is_visible());
+}
+
+#[test]
+#[ignore = "requires an isolated GTK display"]
+fn choice_card_preselects_only_exact_user_literals_and_drops_options() {
+    gtk4::init().unwrap();
+    let parent = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let ui = Controls::new(&parent);
+    ui.prepare_choices(&["Name", "Size"], "Sort by size");
+    assert!(ui.chosen().is_none());
+    assert!(!ui.approve.is_sensitive());
+    ui.choice.set_selected(2);
+    assert_eq!(ui.chosen().as_deref(), Some("Size"));
+    assert!(ui.approve.is_sensitive());
+    ui.prepare_choices(&["100%", "150%"], "Use Zoom \"150%\"");
+    assert_eq!(ui.chosen().as_deref(), Some("150%"));
+    ui.render(None);
+    assert!(ui.chosen().is_none());
     assert!(!ui.card.is_visible());
 }
 

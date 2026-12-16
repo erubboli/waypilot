@@ -70,6 +70,32 @@ box.pack_start(entry, False, False, 0)
 secret = Gtk.Entry(visibility=False)
 secret.get_accessible().set_name('Filter')
 box.pack_start(secret, False, False, 0)
+combo = Gtk.ComboBoxText()
+combo.get_accessible().set_name('Zoom')
+for name in ['100%', '150%']:
+    combo.append_text(name)
+combo.set_active(0)
+box.pack_start(combo, False, False, 0)
+ambiguous = Gtk.ComboBoxText()
+ambiguous.get_accessible().set_name('Theme')
+for name in ['Light', 'Dark', 'dark']:
+    ambiguous.append_text(name)
+ambiguous.set_active(0)
+box.pack_start(ambiguous, False, False, 0)
+order = Gtk.ListBox()
+order.get_accessible().set_name('Sort by')
+order.set_selection_mode(Gtk.SelectionMode.SINGLE)
+for name in ['Name', 'Size']:
+    row = Gtk.ListBoxRow()
+    row.get_accessible().set_name(name)
+    row.add(Gtk.Label(label=name))
+    order.add(row)
+order.select_row(order.get_row_at_index(0))
+box.pack_start(order, False, False, 0)
+scroll = Gtk.ScrolledWindow()
+scroll.set_overlay_scrolling(False)
+scroll.add(Gtk.Label(label='line\n' * 200))
+box.pack_start(scroll, True, True, 0)
 win.add(box)
 win.show_all()
 Gtk.main()
@@ -121,6 +147,48 @@ Gtk.main()
     assert_eq!(
         old.insert("replacement", &cancel, || true),
         controls::Outcome::Stopped
+    );
+    assert!(
+        review("Theme", Proposal::Select).is_none(),
+        "duplicate choices must block review"
+    );
+    for (name, current, next) in [("Zoom", "100%", "150%"), ("Sort by", "Name", "Size")] {
+        let pick = || review(name, Proposal::Select).unwrap_or_else(|| panic!("missing {name}"));
+        let old = pick();
+        assert_eq!(old.current_choice(), Some(current));
+        assert_eq!(old.options(), vec![next]);
+        assert_eq!(
+            pick().choose("invalid", &cancel, || true),
+            controls::Outcome::Stopped
+        );
+        assert_eq!(
+            pick().choose(next, &cancel, || false),
+            controls::Outcome::Stopped
+        );
+        assert_eq!(
+            pick().choose(next, &cancel, || true),
+            controls::Outcome::Selected
+        );
+        assert_eq!(pick().current_choice(), Some(next));
+        assert_eq!(
+            old.choose(next, &cancel, || true),
+            controls::Outcome::Stopped
+        );
+    }
+    let scroll = || review("Vertical scrollbar", Proposal::Scroll).expect("missing scrollbar");
+    let old = scroll();
+    assert_eq!(old.options(), vec!["Down"]);
+    assert_eq!(
+        scroll().choose("Down", &cancel, || true),
+        controls::Outcome::Scrolled
+    );
+    assert_eq!(
+        old.choose("Down", &cancel, || true),
+        controls::Outcome::Stopped
+    );
+    assert_eq!(
+        scroll().choose("Up", &cancel, || true),
+        controls::Outcome::Scrolled
     );
     let mut stale = review("Word wrap", Proposal::SetChecked(true));
     for desired in [true, false] {

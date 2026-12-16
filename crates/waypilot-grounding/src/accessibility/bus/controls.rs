@@ -4,7 +4,10 @@ use super::{
     Connection, LogicalRect, MAX_DEPTH, MAX_NODES, MonitorInfo, ObjectRefExt, ObjectRefOwned, Role,
     State, WindowInfo, connect, extents, menus, project, resolve, visible,
 };
+mod choice;
 mod entry;
+use choice::Choice;
+pub const SCROLL_LABEL: &str = "Vertical scrollbar";
 use crate::Cancellation;
 pub use entry::valid_input;
 use std::{
@@ -19,6 +22,8 @@ pub enum Outcome {
     Checked(bool),
     ButtonChanged,
     Inserted(i32),
+    Selected,
+    Scrolled,
     Stopped,
     Unverified,
 }
@@ -67,6 +72,23 @@ pub fn allowed_control(label: &str, proposal: &Proposal) -> bool {
             name.as_str(),
             "find" | "filter" | "search" | "find text" | "search text" | "filter text"
         ),
+        Proposal::Select => matches!(
+            name.as_str(),
+            "zoom"
+                | "view"
+                | "view mode"
+                | "sort by"
+                | "sort order"
+                | "layout"
+                | "orientation"
+                | "font size"
+                | "page size"
+                | "paper size"
+                | "units"
+                | "display mode"
+                | "theme"
+        ),
+        Proposal::Scroll => label == SCROLL_LABEL,
         Proposal::Menus(_) => false,
     }
 }
@@ -77,6 +99,7 @@ struct Match {
     node: ObjectRefOwned,
     bounds: LogicalRect,
     action: Option<String>,
+    choice: Option<Choice>,
     role: Role,
 }
 
@@ -117,10 +140,11 @@ async fn locate(
         return None;
     }
     let root = resolve(bus, win).await.ok()??;
-    let mut queue = VecDeque::from([(root.clone(), 0)]);
+    let scrolling = matches!(proposal, Proposal::Scroll);
+    let mut queue = VecDeque::from([(root.clone(), 0, false)]);
     let mut seen = HashSet::new();
     let mut found = None;
-    while let Some((node, depth)) = queue.pop_front() {
+    while let Some((node, depth, in_pane)) = queue.pop_front() {
         if depth >= MAX_DEPTH
             || !seen.insert(node.path_as_str().to_owned())
             || seen.len() > MAX_NODES
@@ -153,16 +177,26 @@ async fn locate(
                 continue;
             }
             for child in menus::children(bus, &node).await? {
-                queue.push_back((child, depth + 1));
+                queue.push_back((child, depth + 1, role == Role::ScrollPane));
             }
             if seen.len() + queue.len() > MAX_NODES {
                 return None;
             }
             continue;
         }
-        if !matches!(
+        if scrolling {
+            if !in_pane
+                || role != Role::ScrollBar
+                || !p.get_state().await.ok()?.contains(State::Vertical)
+            {
+                continue;
+            }
+        } else if !matches!(
             role,
-            Role::Button
+            Role::ComboBox
+                | Role::List
+                | Role::ListBox
+                | Role::Button
                 | Role::CheckBox
                 | Role::ToggleButton
                 | Role::RadioButton
@@ -190,17 +224,39 @@ async fn locate(
     else {
         return None;
     };
-    if !current.trim().eq_ignore_ascii_case(label)
+    if (!scrolling && !current.trim().eq_ignore_ascii_case(label))
         || !visible(states)
         || !states.contains(State::Enabled)
         || !states.contains(State::Sensitive)
         || states.contains(State::Indeterminate)
-        || states.contains(State::HasPopup)
+        || (states.contains(State::HasPopup) && role != Role::ComboBox)
         || states.contains(State::Pressed)
     {
         return None;
     }
-    let action = if matches!(proposal, Proposal::Fill) {
+    let choice = match proposal {
+        Proposal::Select
+            if matches!(role, Role::ComboBox | Role::ListBox | Role::List)
+                && !states.contains(State::Multiselectable)
+                && !states.contains(State::Editable)
+                && !states.contains(State::Expanded) =>
+        {
+            Some(Choice::list(bus, &node, role).await?)
+        }
+        Proposal::Scroll
+            if role == Role::ScrollBar
+                && states.contains(State::Vertical)
+                && !states.contains(State::Horizontal)
+                && !states.contains(State::ReadOnly) =>
+        {
+            Some(Choice::scroll(bus, &node).await?)
+        }
+        Proposal::Select | Proposal::Scroll => return None,
+        _ => None,
+    };
+    let action = if choice.is_some() {
+        None
+    } else if matches!(proposal, Proposal::Fill) {
         if !entry::editable(role, states) || !entry::empty(bus, &node).await {
             return None;
         }
@@ -226,6 +282,7 @@ async fn locate(
         node,
         bounds,
         action,
+        choice,
     })
 }
 
@@ -286,6 +343,24 @@ impl Review {
             Ticket::Single(s) => s.verified.bounds,
         }
     }
+    fn choice(&self) -> Option<&Choice> {
+        let Ticket::Single(s) = &self.0 else {
+            return None;
+        };
+        s.verified.choice.as_ref()
+    }
+    pub fn options(&self) -> Vec<&str> {
+        self.choice().map_or_else(Vec::new, Choice::options)
+    }
+    pub fn current_choice(&self) -> Option<&str> {
+        self.choice()?.current()
+    }
+    pub fn choose(self, name: &str, cancel: &Cancellation, focused: impl Fn() -> bool) -> Outcome {
+        if !self.options().contains(&name) {
+            return Outcome::Stopped;
+        }
+        self.dispatch(Some(name), cancel, focused)
+    }
     pub fn execute(self, cancel: &Cancellation, focused: impl Fn() -> bool) -> Outcome {
         self.dispatch(None, cancel, focused)
     }
@@ -314,7 +389,9 @@ impl Review {
                 };
                 let task = async {
                     match value {
-                        Some(text) => s.fill(text, &guard).await,
+                        Some(name) if s.verified.choice.is_some() => s.choose(name, &guard).await,
+                        Some(text) if s.proposal == Proposal::Fill => s.fill(text, &guard).await,
+                        Some(_) => Outcome::Stopped,
                         None => s.run(&guard).await,
                     }
                 };
