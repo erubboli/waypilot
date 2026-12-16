@@ -188,7 +188,8 @@ Waypilot checks the focused window, output, cursor, clients, layers and fresh OC
 
 ### Wordcraft: open View and zoom to 150%
 
-1. Use the native English Wordcraft window with a non-sensitive document. Keep the ribbon and bottom-right zoom percentage visible. For this task start at 100%, 110%, 120%, 130% or 140%.
+1. Use a non-sensitive document in English Wordcraft. **Wordcraft’s Automatic display setting can select XWayland**, where highlighting works but pointer actions are disabled. Save your work, quit Wordcraft completely, then run `WORDCRAFT_WAYLAND=1 wordcraft` for this launch. To make it persistent, choose native Wayland in **File → Options → Advanced → Linux display server** and restart Wordcraft.
+   Maximize the window: a narrow View ribbon can collapse Zoom In and Zoom Out into a dropdown. Keep the bottom-right percentage visible and start at 100%, 110%, 120%, 130% or 140%. If approval is disabled, the card explains why. After correcting the issue, locate View again.
 2. In **Local pointer**, locate `View`. A unique, high-confidence tab with other recognized tabs on the same row can be clicked once. Other supported tabs include Home, Insert, Draw, Design, Layout, References, Mailings and Review.
 3. **Click once** and **Approve View → 150% zoom** are different choices. The latter authorizes just this display change in the reviewed window: open View if needed, then at most five Zoom In clicks. The whole task is limited to six clicks and 25 seconds. Each increase must show exactly ten more percentage points in the status bar. If the readout cannot be verified, the task stops rather than retrying.
 

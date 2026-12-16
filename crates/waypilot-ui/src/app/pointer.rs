@@ -14,6 +14,7 @@ pub(super) struct Panel {
     provider: gtk4::Button,
     note: gtk4::Label,
     card: gtk4::Box,
+    actions: gtk4::Box,
     description: gtk4::Label,
     click: gtk4::Button,
     up: gtk4::Button,
@@ -66,6 +67,7 @@ impl Panel {
             provider,
             note,
             card,
+            actions: buttons,
             description,
             click,
             up,
@@ -106,17 +108,38 @@ impl Panel {
             self.switch.set_label("Local pointer");
         }
     }
-    fn show(&mut self, review: PointerReview) {
+    fn clear(&mut self) {
+        self.review = None;
+        self.card.set_visible(false);
+        self.description.set_text("");
+        self.actions.set_visible(false);
+        self.zoom.set_sensitive(false);
+        self.zoom.set_visible(false);
+    }
+    fn block_zoom(&mut self, reason: &str) {
+        self.clear();
+        self.description.set_text(reason);
+        self.zoom.set_visible(true);
+        self.card.set_visible(true);
+    }
+    fn show(&mut self, review: PointerReview, blocked: Option<&str>) {
         let mut text = review.description();
         let start = review.zoom_start();
         if let Some(percent) = start {
             text.push_str(&format!("\nOptional task: open View if needed, then Zoom In from {percent}% to 150% in verified 10-point steps. Up to {} clicks · 25 s · no retry. Move mouse to stop.",1+(150-percent)/10));
-        } else if review.is_view_tab() {
-            text.push_str("\nFor the zoom task keep the bottom-right percentage visible (100–140%, multiples of 10).")
+            if review.narrow_ribbon() {
+                text.push_str("\nNarrow window: maximize Wordcraft and locate View again if Zoom In is collapsed.");
+            }
+        } else if let Some(reason) = blocked {
+            text.push('\n');
+            text.push_str(reason);
         }
         self.description.set_text(&text);
         self.click.set_visible(review.can_click());
-        self.zoom.set_visible(start.is_some());
+        self.actions.set_visible(true);
+        self.zoom.set_visible(start.is_some() || blocked.is_some());
+        self.zoom
+            .set_sensitive(start.is_some() && blocked.is_none());
         self.review = Some(review);
         self.card.set_visible(true);
     }
@@ -197,6 +220,7 @@ impl UiState {
         let allowed = self.pointer_allowed();
         let suggestion = self.suggested_label();
         let available = self.can_switch();
+        let xwayland = self.selected_window().is_some_and(|w| w.xwayland);
         let Some(panel) = &mut self.pointer else {
             return;
         };
@@ -207,16 +231,22 @@ impl UiState {
             self.ollama_model.is_none().then_some(self.codex),
             suggestion,
         );
-        panel.review = None;
-        panel.card.set_visible(false);
-        panel.description.set_text("");
+        panel.clear();
+        if panel.enabled && xwayland {
+            panel.note.set_text("XWayland · highlighting only. Relaunch the app in native Wayland mode for pointer actions.");
+        }
+        if !panel.enabled || !matches!(self.share, Share::Region) || self.context_stale {
+            return;
+        }
+        let query = self.entry.text();
+        let blocked = self.session.zoom_blocker(&self.context, query.as_str());
+        if let Some(reason) = blocked {
+            panel.block_zoom(reason);
+        }
         if !allowed {
             return;
         }
-        let Some(review) = self
-            .session
-            .pointer_review(&self.context, self.entry.text().as_str())
-        else {
+        let Some(review) = self.session.pointer_review(&self.context, query.as_str()) else {
             return;
         };
         let [cue] = cues else {
@@ -227,11 +257,14 @@ impl UiState {
         }
         let monitor = &self.context.monitors[0];
         if !self.overlay.pin_to_monitor(&monitor.name) {
+            if review.is_view_tab() {
+                panel.block_zoom("Cannot place the highlight on this monitor. Locate View again.");
+            }
             return;
         }
         self.dock.avoid_control(monitor, review.bounds());
         cue.kind = AnnotationKind::ActionPreview;
-        panel.show(review);
+        panel.show(review, blocked);
     }
     pub(super) fn connect_pointer(state: &Rc<RefCell<Self>>) {
         let s = state.borrow();
@@ -295,8 +328,7 @@ impl UiState {
                 && let Ok(mut s) = st.try_borrow_mut()
                 && let Some(panel) = s.pointer.as_mut()
             {
-                panel.review = None;
-                panel.card.set_visible(false);
+                panel.clear();
             }
         });
     }
@@ -309,6 +341,22 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     let make = || gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     let (drawer, body) = (make(), make());
     let mut panel = Panel::new(&drawer, &body, false);
+    let window = gtk4::Window::new();
+    body.append(&drawer);
+    window.set_child(Some(&body));
+    panel.block_zoom("XWayland · use native Wayland");
+    window.present();
+    let loop_ = gtk4::glib::MainLoop::new(None, false);
+    let done = loop_.clone();
+    gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || done.quit());
+    loop_.run();
+    assert!(panel.zoom.is_mapped() && panel.zoom.width() > 0);
+    assert!(panel.card.is_visible() && panel.zoom.is_visible());
+    assert!(!panel.zoom.is_sensitive() && !panel.actions.is_visible());
+    assert!(panel.description.text().contains("XWayland"));
+    assert!(panel.review.is_none());
+    panel.clear();
+    assert!(!panel.card.is_visible());
     panel.modes(false, true, Some(false), None);
     assert!(panel.provider.is_visible() && panel.switch.is_visible());
     panel.modes(true, true, Some(true), None);
@@ -323,4 +371,5 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     assert!(
         !panel.switch.is_sensitive() && !panel.provider.is_visible() && panel.note.is_visible()
     );
+    window.close();
 }

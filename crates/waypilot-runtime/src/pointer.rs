@@ -39,6 +39,10 @@ impl PointerReview {
         }
         self.ribbon?.start()
     }
+    pub fn narrow_ribbon(&self) -> bool {
+        self.target.window.bounds.width < 1100.
+            && self.ribbon.is_some_and(|proof| !proof.zoom_visible())
+    }
     fn zoom(self, cancel: &Cancellation) -> Completion {
         let initial = self.ribbon.ok_or(Error::Changed)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
@@ -231,6 +235,49 @@ impl Runtime {
             bounds,
             generation: self.state.generation(),
         })
+    }
+    /// Explain a blocked Wordcraft task without issuing a ticket. Only a
+    /// current local View lookup can surface this message, never a model turn.
+    pub fn zoom_blocker(&self, context: &DesktopContext, query: &str) -> Option<&'static str> {
+        let live = self.live_target.as_ref()?;
+        let (window, _) = live.pointer_scope.as_ref()?;
+        let plan = self.state.active_plan.as_ref()?;
+        if self.state.phase != SessionPhase::Guiding
+            || live.query != query
+            || !query.trim().eq_ignore_ascii_case("View")
+            || !waypilot_grounding::is_wordcraft(&window.app_id)
+            || plan.provider_label != "local/tesseract-tiled-ocr"
+        {
+            return None;
+        }
+        if window.xwayland {
+            return Some(
+                "Wordcraft is using XWayland. Save your work, fully quit Wordcraft, then run WORDCRAFT_WAYLAND=1 wordcraft. Maximize it and locate View again.",
+            );
+        }
+        if context.monitors.len() != 1 {
+            return Some("Local pointer requires one active monitor.");
+        }
+        if context.active_window.as_ref() != Some(window) {
+            return Some("Focus the same Wordcraft window and locate View again.");
+        }
+        if live.started.elapsed() > Duration::from_secs(30) {
+            return Some("The 30-second review expired. Locate View again.");
+        }
+        if unique_bounds(plan, "View").is_none() {
+            return Some("Need one clear View label. Uncover the ribbon and locate View again.");
+        }
+        let Some(review) = self.pointer_review(context, query) else {
+            return Some(
+                "Cannot verify the focused Wordcraft window and monitor. Locate View again.",
+            );
+        };
+        let Some(proof) = review.ribbon else {
+            return Some(
+                "Could not verify View beside other ribbon tabs. Maximize Wordcraft and locate View again.",
+            );
+        };
+        proof.start().is_none().then(|| proof.zoom_blocker())
     }
     pub fn pointer_pending(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.pointer)

@@ -151,6 +151,18 @@ pub(super) fn observe_locked(
     })
 }
 impl Ribbon {
+    pub(super) fn zoom_visible(self) -> bool {
+        self.zoom_in.is_some()
+    }
+    pub(super) fn zoom_blocker(self) -> &'static str {
+        match self.percent {
+            Some(150) => "Wordcraft is already at 150% zoom.",
+            Some(_) => "Start at 100%, 110%, 120%, 130% or 140%, then locate View again.",
+            None => {
+                "Cannot read the zoom percentage. Uncover the bottom-right status bar and locate View again."
+            }
+        }
+    }
     pub(super) fn start(self) -> Option<u16> {
         self.percent
             .filter(|p| (100..150).contains(p) && p % 10 == 0)

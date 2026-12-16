@@ -61,6 +61,13 @@ fn stale_approval_cannot_start_a_zoom_task() {
         query: "View".into(),
     };
     runtime.live_target = Some(live);
+    assert!(
+        runtime
+            .zoom_blocker(&ctx, "View")
+            .unwrap()
+            .contains("ribbon")
+    );
+    assert!(runtime.zoom_blocker(&ctx, "Review").is_none());
     let unverified = runtime.pointer_review(&ctx, "View").unwrap();
     assert!(!unverified.can_click());
     assert_eq!(unverified.zoom_start(), None);
@@ -74,7 +81,24 @@ fn stale_approval_cannot_start_a_zoom_task() {
     let review = runtime.pointer_review(&ctx, "View").unwrap();
     assert!(review.can_click());
     assert_eq!(review.zoom_start(), Some(100));
+    assert_eq!(runtime.zoom_blocker(&ctx, "View"), None);
+    let mut x11 = ctx.clone();
+    x11.active_window.as_mut().unwrap().xwayland = true;
+    x11.workspace_windows[0].xwayland = true;
+    runtime
+        .live_target
+        .as_mut()
+        .unwrap()
+        .pointer_scope
+        .as_mut()
+        .unwrap()
+        .0
+        .xwayland = true;
+    assert!(runtime.pointer_review(&x11, "View").is_none());
+    let reason = runtime.zoom_blocker(&x11, "View").unwrap();
+    assert!(reason.contains("XWayland") && reason.contains("WORDCRAFT_WAYLAND=1 wordcraft"));
     runtime.emergency_stop();
+    assert_eq!(runtime.zoom_blocker(&x11, "View"), None);
     assert!(
         runtime
             .approve_wordcraft_zoom(review, &ctx, "View")
