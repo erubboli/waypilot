@@ -29,6 +29,8 @@ pub enum RuntimeError {
         "No visible change in the shared window. Nothing sent. If a dialog opened separately, share that window. Use I’m stuck to retry the same view."
     )]
     Unchanged,
+    #[error("{0}")]
+    UnsupportedTask(&'static str),
     #[error("Inspection worker exited")]
     WorkerExited,
 }
@@ -42,6 +44,8 @@ impl From<waypilot_core::worker::WorkerError> for RuntimeError {
 mod automation;
 use automation::Automation;
 pub use automation::Mode;
+mod intent;
+pub use intent::LocalRequest;
 mod lookup;
 mod pointer;
 pub use pointer::{Gesture, PointerReview};
@@ -499,6 +503,14 @@ impl Runtime {
             // Let the compositor remove old reticles before acquiring pixels.
             thread::sleep(Duration::from_millis(35));
             cancel.check()?;
+            let request = LocalRequest::parse(&query);
+            let label = if pointer {
+                request
+                    .label(&window.app_id)
+                    .map_err(RuntimeError::UnsupportedTask)?
+            } else {
+                query.as_str()
+            };
             let snapshot = if pointer {
                 let snapshot = waypilot_grounding::inspect_region_ocr_cancellable(
                     &window, &monitor, exclusion, cancel,
@@ -506,7 +518,7 @@ impl Runtime {
                 let lookup = LocalLookup {
                     window,
                     monitor,
-                    label: query.trim().into(),
+                    label: label.into(),
                 };
                 if let Some(proof) = pointer::ribbon::observe(&lookup, &snapshot) {
                     let _ = ribbon.set(proof);
@@ -516,7 +528,14 @@ impl Runtime {
                 inspect_live_cancellable(&window, &monitor, exclusion, cancel)?
             };
             cancel.check()?;
-            Ok(build_grounded_guidance(&query, &snapshot))
+            let mut plan = build_grounded_guidance(label, &snapshot);
+            if pointer && let LocalRequest::ZoomTo(percent) = request {
+                plan.summary = format!("Wordcraft · review zoom to {percent}%");
+                if let Some(step) = plan.steps.first_mut() {
+                    step.instruction = "Verify the highlighted View tab before approving".into();
+                }
+            }
+            Ok(plan)
         });
         if self.pending.is_some() {
             self.live_target = Some(target);

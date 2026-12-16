@@ -88,6 +88,27 @@ fn check_approval(xwayland: bool) {
     assert!(review.can_click());
     assert_eq!(review.zoom_start(), Some(100));
     assert_eq!(runtime.zoom_blocker(&ctx, "View"), None);
+    // The entry keeps the goal verbatim. Only grounding uses the tab name.
+    let goal = "increase zoom to 150%";
+    runtime.live_target.as_mut().unwrap().query = goal.into();
+    let task = runtime.pointer_review(&ctx, goal).unwrap();
+    assert_eq!(task.zoom_start(), Some(100));
+    assert_eq!(task.zoom_target(), Some(150));
+    assert!(task.task_only());
+    assert!(runtime.zoom_blocker(&ctx, goal).is_none());
+    assert!(runtime.pointer_review(&ctx, "View").is_none());
+    assert!(
+        runtime
+            .pointer_review(&ctx, "increase zoom to 120%")
+            .is_none()
+    );
+    assert!(
+        runtime
+            .approve_pointer(task, &ctx, goal, waypilot_hyprland::pointer::Gesture::Click)
+            .is_err()
+    );
+    assert!(!runtime.pointer_pending());
+    runtime.live_target.as_mut().unwrap().query = "View".into();
     let mut switched = ctx.clone();
     switched.active_window.as_mut().unwrap().xwayland = !xwayland;
     switched.workspace_windows[0].xwayland = !xwayland;
@@ -182,7 +203,7 @@ fn verified_sequence_stops_at_goal_and_never_repeats_uncertain_steps() {
         ..initial
     };
     let mut log = vec![];
-    let result = run(initial, |before, action| {
+    let result = run(initial, 150, |before, action| {
         log.push(action);
         Some(match action {
             Step::View => opened,
@@ -204,9 +225,21 @@ fn verified_sequence_stops_at_goal_and_never_repeats_uncertain_steps() {
             Step::Increase
         ]
     );
+    let mut steps = 0;
+    assert!(run(opened, 120, |before, _| {
+        steps += 1;
+        Some(Ribbon {
+            percent: Some(before.percent? + 10),
+            ..before
+        })
+    }));
+    assert_eq!(steps, 2);
+    for requested in [100, 105, 151, 160, 65535] {
+        assert!(!run(opened, requested, |_, _| panic!("invalid goal")));
+    }
     for unexpected in [None, Some(100), Some(120), Some(150)] {
         let mut calls = 0;
-        assert!(!run(opened, |before, _| {
+        assert!(!run(opened, 150, |before, _| {
             calls += 1;
             Some(Ribbon {
                 percent: unexpected,
@@ -216,12 +249,12 @@ fn verified_sequence_stops_at_goal_and_never_repeats_uncertain_steps() {
         assert_eq!(calls, 1);
     }
     for percent in [None, Some(90), Some(103), Some(150), Some(160)] {
-        assert!(!run(Ribbon { percent, ..initial }, |_, _| panic!(
+        assert!(!run(Ribbon { percent, ..initial }, 150, |_, _| panic!(
             "ineligible"
         )));
     }
     let mut calls = 0;
-    assert!(!run(initial, |_, _| {
+    assert!(!run(initial, 150, |_, _| {
         calls += 1;
         None
     }));

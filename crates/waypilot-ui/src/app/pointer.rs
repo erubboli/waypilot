@@ -6,7 +6,7 @@ use waypilot_core::{
     annotations::{Annotation, AnnotationKind},
     session::OperatingMode,
 };
-use waypilot_runtime::{Gesture, Mode, PointerReview};
+use waypilot_runtime::{Gesture, LocalRequest, Mode, PointerReview};
 
 pub(super) struct Panel {
     enabled: bool,
@@ -54,7 +54,7 @@ impl Panel {
             button.add_css_class("wp-ghost-btn");
             buttons.append(button);
         }
-        let zoom = gtk4::Button::with_label("Approve View → 150% zoom");
+        let zoom = gtk4::Button::new();
         zoom.add_css_class("wp-action-btn");
         card.append(&description);
         card.append(&buttons);
@@ -95,14 +95,22 @@ impl Panel {
         self.switch.set_visible(!sharing || suggestion.is_some());
         self.note.set_visible(self.enabled || suggestion.is_some());
         if let Some(label) = suggestion {
-            self.switch
-                .set_label(&format!("Stop sharing · copy “{label}” to Locate"));
-            self.note
-                .set_text("Label only. Switch to Local pointer for a fresh region scan.");
+            if let LocalRequest::ZoomTo(percent) = LocalRequest::parse(&label) {
+                self.switch
+                    .set_label(&format!("Stop sharing · keep {percent}% zoom request"));
+                self.note.set_text(
+                    "Then choose Local pointer and press Enter. No shared coordinates are used.",
+                );
+            } else {
+                self.switch
+                    .set_label(&format!("Stop sharing · copy “{label}” to Locate"));
+                self.note
+                    .set_text("Label only. Switch to Local pointer for a fresh region scan.");
+            }
         } else if self.enabled {
             self.switch.set_label("Back to guidance");
             self.note.set_text(
-                "Local pointer · screen regions include overlaps. Locate a label to review.",
+                "Local pointer · regions include overlaps. Enter a task or a visible label.",
             );
         } else {
             self.switch.set_label("Local pointer");
@@ -116,17 +124,22 @@ impl Panel {
         self.zoom.set_sensitive(false);
         self.zoom.set_visible(false);
     }
-    fn block_zoom(&mut self, reason: &str) {
+    fn block_zoom(&mut self, reason: &str, goal: u16) {
         self.clear();
         self.description.set_text(reason);
+        self.zoom.set_label(&format!("Approve View → {goal}% zoom"));
         self.zoom.set_visible(true);
         self.card.set_visible(true);
     }
     fn show(&mut self, review: PointerReview, blocked: Option<&str>) {
         let mut text = review.description();
         let start = review.zoom_start();
-        if let Some(percent) = start {
-            text.push_str(&format!("\nOptional task: open View if needed, then Zoom In from {percent}% to 150% in verified 10-point steps. Up to {} clicks · 25 s · no retry. Move mouse to stop.",1+(150-percent)/10));
+        if let Some(goal) = review.zoom_target() {
+            self.zoom.set_label(&format!("Approve View → {goal}% zoom"));
+        }
+        if let (Some(percent), Some(goal)) = (start, review.zoom_target()) {
+            let clicks = 1 + (goal - percent) / 10;
+            text.push_str(&format!("\nOpen View if needed, then Zoom In from {percent}% to {goal}% in verified 10-point steps. Up to {clicks} clicks · 25 s · no retry. Move mouse to stop."));
             if review.narrow_ribbon() {
                 text.push_str("\nNarrow window: maximize Wordcraft and locate View again if Zoom In is collapsed.");
             }
@@ -136,7 +149,7 @@ impl Panel {
         }
         self.description.set_text(&text);
         self.click.set_visible(review.can_click());
-        self.actions.set_visible(true);
+        self.actions.set_visible(!review.task_only());
         self.zoom.set_visible(start.is_some() || blocked.is_some());
         self.zoom
             .set_sensitive(start.is_some() && blocked.is_none());
@@ -160,10 +173,20 @@ impl UiState {
         if !matches!(self.share, Share::Active(..))
             || self.session.mode() != Mode::Manual
             || self.session.watching()
-            || state.phase != SessionPhase::Guiding
+            || !matches!(state.phase, SessionPhase::Guiding | SessionPhase::Sharing)
             || state.mode != OperatingMode::GuidanceOnly
-            || self.session.goal() != Some(self.entry.text().as_str())
         {
+            return None;
+        }
+        let entry = self.entry.text();
+        // The percentage is always the user's, never a number inferred from
+        // a model response or a shared screenshot.
+        match LocalRequest::parse(entry.as_str()) {
+            LocalRequest::ZoomTo(_) => return Some(entry.to_string()),
+            LocalRequest::UnsupportedZoom => return None,
+            _ => {}
+        }
+        if self.session.goal() != Some(entry.as_str()) {
             return None;
         }
         let t = state
@@ -192,7 +215,7 @@ impl UiState {
             return;
         }
         if self.share.running() {
-            // Copy only a local OCR label. Wait for the portal to close. Neither
+            // Preserve only the typed goal or the approved OCR label. Neither
             // this click nor completion of the close starts a region capture.
             if let Some(label) = self.suggested_label() {
                 self.stop_share();
@@ -235,14 +258,15 @@ impl UiState {
             return;
         }
         let query = self.entry.text();
+        let goal = LocalRequest::parse(query.as_str()).zoom_target();
         let blocked = self.session.zoom_blocker(&self.context, query.as_str());
         let review = self
             .session
             .pointer_review(&self.context, query.as_str())
             .filter(|r| allowed && matches!(cues,[cue] if cue.target_bounds==r.bounds()));
         let Some(review) = review else {
-            if let Some(reason) = blocked {
-                panel.block_zoom(reason);
+            if let (Some(reason), Some(goal)) = (blocked, goal) {
+                panel.block_zoom(reason, goal);
             } else {
                 panel.clear();
             }
@@ -250,8 +274,11 @@ impl UiState {
         };
         let monitor = &self.context.monitors[0];
         if !self.overlay.pin_to_monitor(&monitor.name) {
-            if review.is_view_tab() {
-                panel.block_zoom("Cannot place the highlight on this monitor. Locate View again.");
+            if let Some(goal) = goal {
+                panel.block_zoom(
+                    "Cannot place the highlight on this monitor. Try again.",
+                    goal,
+                );
             } else {
                 panel.clear();
             }
@@ -344,7 +371,11 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     let window = gtk4::Window::new();
     body.append(&drawer);
     window.set_child(Some(&body));
-    panel.block_zoom("Cannot verify the ribbon");
+    panel.block_zoom("Cannot verify the ribbon", 120);
+    assert_eq!(
+        panel.zoom.label().as_deref(),
+        Some("Approve View → 120% zoom")
+    );
     window.present();
     let loop_ = gtk4::glib::MainLoop::new(None, false);
     let done = loop_.clone();
@@ -361,6 +392,9 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     assert!(panel.provider.is_visible() && panel.switch.is_visible());
     panel.modes(true, true, Some(true), None);
     assert!(!panel.provider.is_visible() && !panel.switch.is_visible());
+    panel.modes(true, true, Some(true), Some("increase zoom to 120%".into()));
+    assert!(panel.switch.label().unwrap().contains("keep 120%"));
+    assert!(!panel.enabled && !panel.card.is_visible());
     panel.modes(true, true, Some(true), Some("View".into()));
     assert!(panel.switch.label().unwrap().contains("View"));
     assert!(panel.switch.is_visible() && !panel.card.is_visible() && !panel.enabled);

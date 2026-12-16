@@ -1,7 +1,7 @@
 //! Virtual input is a separate local region workflow. A portal, imported PNG,
 //! semantic proposal or model response is never authority to move the pointer.
 pub(super) mod ribbon;
-use super::{Cancellation, Completion, LocalLookup, Runtime, SessionPhase, controls};
+use super::{Cancellation, Completion, LocalLookup, LocalRequest, Runtime, SessionPhase, controls};
 use std::time::Duration;
 use waypilot_core::{
     annotations::{Annotation, GuidancePlan, GuidanceStep},
@@ -14,6 +14,8 @@ use waypilot_hyprland::pointer::{self, Error};
 
 #[derive(PartialEq)]
 pub struct PointerReview {
+    zoom_target: Option<u16>,
+    task_only: bool,
     ribbon: Option<ribbon::Ribbon>,
     target: LocalLookup,
     bounds: LogicalRect,
@@ -22,13 +24,27 @@ pub struct PointerReview {
 impl PointerReview {
     pub fn description(&self) -> String {
         let win = &self.target.window;
+        if self.task_only {
+            return format!(
+                "{} · {} · {}\nLocal region OCR includes overlaps.",
+                win.app_id, win.title, win.address
+            );
+        }
         format!(
             "{} · {} · {}\nMove the pointer to “{}” and act once. Local region OCR includes overlaps.",
             win.app_id, win.title, win.address, self.target.label
         )
     }
+    pub fn task_only(&self) -> bool {
+        self.task_only
+    }
+    pub fn zoom_target(&self) -> Option<u16> {
+        self.zoom_target
+    }
     pub fn can_click(&self) -> bool {
-        self.ribbon.is_some() || controls::allowed_control(&self.target.label, &Proposal::Press)
+        !self.task_only
+            && (self.ribbon.is_some()
+                || controls::allowed_control(&self.target.label, &Proposal::Press))
     }
     pub fn is_view_tab(&self) -> bool {
         self.ribbon.is_some() && self.target.label.eq_ignore_ascii_case("View")
@@ -37,7 +53,7 @@ impl PointerReview {
         if !self.is_view_tab() {
             return None;
         }
-        self.ribbon?.start()
+        self.ribbon?.start(self.zoom_target?)
     }
     pub fn narrow_ribbon(&self) -> bool {
         self.target.window.bounds.width < 1100.
@@ -45,6 +61,7 @@ impl PointerReview {
     }
     fn zoom(self, cancel: &Cancellation) -> Completion {
         let initial = self.ribbon.ok_or(Error::Changed)?;
+        let goal = self.zoom_target.ok_or(Error::Changed)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
         let area = self.target.window.bounds;
         let evidence = [
@@ -62,7 +79,7 @@ impl PointerReview {
         let mut sent = 0;
         let mut failure = None;
         let mut last_step = None;
-        let done = ribbon::run(initial, |before, step| {
+        let done = ribbon::run(initial, goal, |before, step| {
             last_step = Some(step);
             let bounds = before.bounds(step)?;
             let mut next = None;
@@ -114,7 +131,7 @@ impl PointerReview {
         });
         cancel.check()?;
         let summary = if done {
-            format!("Wordcraft · verified 150% zoom after {sent} clicks")
+            format!("Wordcraft · verified {goal}% zoom after {sent} clicks")
         } else if let Some(err) = failure {
             format!("Wordcraft stopped · {err}")
         } else if last_step == Some(ribbon::Step::View) {
@@ -225,7 +242,8 @@ impl Runtime {
         {
             return None;
         }
-        let label = query.trim();
+        let request = LocalRequest::parse(query);
+        let label = request.label(&live.app_id).ok()?;
         if !(2..=48).contains(&label.chars().count())
             || !label
                 .chars()
@@ -240,6 +258,8 @@ impl Runtime {
         }
         let bounds = unique_bounds(self.state.active_plan.as_ref()?, label)?;
         Some(PointerReview {
+            zoom_target: request.zoom_target(),
+            task_only: matches!(request, LocalRequest::ZoomTo(_)),
             ribbon: live
                 .ribbon
                 .get()
@@ -256,9 +276,9 @@ impl Runtime {
         let live = self.live_target.as_ref()?;
         let (window, _) = live.pointer_scope.as_ref()?;
         let plan = self.state.active_plan.as_ref()?;
+        let goal = LocalRequest::parse(query).zoom_target()?;
         if self.state.phase != SessionPhase::Guiding
             || live.query != query
-            || !query.trim().eq_ignore_ascii_case("View")
             || !waypilot_grounding::is_wordcraft(&window.app_id)
             || plan.provider_label != "local/tesseract-tiled-ocr"
         {
@@ -286,7 +306,10 @@ impl Runtime {
                 "Could not verify View beside other ribbon tabs. Maximize Wordcraft and locate View again.",
             );
         };
-        proof.start().is_none().then(|| proof.zoom_blocker())
+        proof
+            .start(goal)
+            .is_none()
+            .then(|| proof.zoom_blocker(goal))
     }
     pub fn pointer_pending(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.pointer)
@@ -298,7 +321,8 @@ impl Runtime {
         query: &str,
         gesture: Gesture,
     ) -> Result<(), Error> {
-        if self.pointer_review(context, query).as_ref() != Some(&review)
+        if review.task_only()
+            || self.pointer_review(context, query).as_ref() != Some(&review)
             || (gesture == Gesture::Click && !review.can_click())
         {
             return Err(Error::Changed);
