@@ -127,7 +127,14 @@ fn rejects_another_window_layer_or_missing_surface_data() {
     let client = serde_json::json!({"at":[100,100],"size":[400,300],"workspace":{"id":win.workspace.id},"mapped":true,"hidden":false,"pinned":false,"address":win.address});
     let clients = serde_json::json!([client]);
     let check = |layers: &serde_json::Value, clients: &serde_json::Value| {
-        unobstructed(&layers.to_string(), &clients.to_string(), &mon, &win, &at)
+        unobstructed(
+            &layers.to_string(),
+            &clients.to_string(),
+            &mon,
+            &win,
+            &at,
+            &[],
+        )
     };
     assert_eq!(check(&layers, &clients), Some(true));
     assert_eq!(check(&layers, &serde_json::json!([])), Some(false));
@@ -138,6 +145,21 @@ fn rejects_another_window_layer_or_missing_surface_data() {
         check(&layers, &serde_json::json!([client, other])),
         Some(false)
     );
+    let evidence = [LogicalRect::new(440., 370., 55., 24.)];
+    let verify = |layers: &serde_json::Value| {
+        unobstructed(
+            &layers.to_string(),
+            &clients.to_string(),
+            &mon,
+            &win,
+            &at,
+            &evidence,
+        )
+    };
+    assert_eq!(verify(&layers), Some(true));
+    layers[&mon.name]["levels"]["3"] = serde_json::json!([{"x":480,"y":375,"w":130,"h":100}]);
+    assert_eq!(verify(&layers), Some(false));
+    assert_eq!(check(&layers, &clients), Some(true));
     layers[&mon.name]["levels"]["3"] = serde_json::json!([{"x":140,"y":180,"w":130,"h":100}]);
     assert_eq!(check(&layers, &clients), Some(false));
 }
@@ -152,7 +174,8 @@ fn cancellation_during_a_recheck_fences_the_click() {
         mon: &desktop.monitors[0],
         at: Cursor { x: 20., y: 20. },
         cancel: &cancel,
-        started: Instant::now(),
+        deadline: Instant::now() + Duration::from_secs(5),
+        evidence: &[],
     };
     let events = isolated(true, |socket| {
         let result = wire::perform(

@@ -61,7 +61,9 @@ impl UiState {
     }
 
     pub(super) fn stop_share(&mut self) {
-        if self.share.running() {
+        // Close completion and Grant::drop can both arrive after a manual
+        // stop. Don't clear a newly entered local search a second time.
+        if matches!(self.share, Share::Selecting(_) | Share::Active(..)) {
             self.share.stop();
             self.entry.set_text("");
             self.session.sharing_ended();
@@ -175,6 +177,7 @@ impl UiState {
         }
         s.check_shield();
         if s.force_demo
+            || s.pointer_enabled()
             || s.context_stale
             || matches!(s.session.state().phase, SessionPhase::ShieldPaused { .. })
         {

@@ -222,6 +222,11 @@ impl Controls {
             self.dock.position().apply(&window);
         }
     }
+    pub(super) fn clear_top(&mut self) {
+        if !self.dock.position().bottom {
+            self.change(true, false);
+        }
+    }
     pub(super) fn change(&mut self, move_only: bool, sharing: bool) {
         let Some(window) = self.window.upgrade() else {
             return;

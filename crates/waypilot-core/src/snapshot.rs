@@ -37,6 +37,7 @@ impl Thumbnail {
             thumbnail: self.clone(),
             label,
             proposal: None,
+            pointer_hint: false,
             rect: [
                 left.saturating_sub(5),
                 top.saturating_sub(5),
@@ -45,6 +46,22 @@ impl Thumbnail {
             ],
         }
     }
+}
+
+/// English navigation tabs, never File, commands, or document content.
+pub fn ribbon_tab(label: &str) -> bool {
+    matches!(
+        label.to_ascii_lowercase().as_str(),
+        "home"
+            | "insert"
+            | "draw"
+            | "design"
+            | "layout"
+            | "references"
+            | "mailings"
+            | "review"
+            | "view"
+    )
 }
 
 /// A suggestion for local inspection, never a grant to execute.
@@ -68,6 +85,8 @@ pub struct SnapshotTarget {
     /// Only local OCR marks supply names. Estimated boxes have no search label.
     pub label: Option<String>,
     pub proposal: Option<Proposal>,
+    /// A confident marked press may prefill a fresh local search, never its bounds.
+    pub pointer_hint: bool,
 }
 impl std::fmt::Debug for SnapshotTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

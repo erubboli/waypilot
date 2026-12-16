@@ -134,19 +134,35 @@ struct Client {
 struct Workspace {
     id: i32,
 }
+/// Screen-space evidence that must remain visible throughout a bounded task.
+pub struct TaskStep {
+    pub previous: Option<LogicalRect>,
+    pub deadline: Instant,
+    pub evidence: [LogicalRect; 2],
+}
 fn unobstructed(
     layers: &str,
     clients: &str,
     mon: &MonitorInfo,
     win: &WindowInfo,
     at: &Cursor,
+    evidence: &[LogicalRect],
 ) -> Option<bool> {
+    let obstructs = |area: LogicalRect| {
+        area.contains(at.x, at.y)
+            || evidence.iter().any(|rect| {
+                area.x < rect.x + rect.width
+                    && area.x + area.width > rect.x
+                    && area.y < rect.y + rect.height
+                    && area.y + area.height > rect.y
+            })
+    };
     let all: serde_json::Value = serde_json::from_str(layers).ok()?;
     let levels = &all.get(&mon.name)?["levels"];
     for level in ["2", "3"] {
         for layer in levels.get(level)?.as_array()? {
             let l: Layer = serde_json::from_value(layer.clone()).ok()?;
-            if LogicalRect::new(l.x, l.y, l.w, l.h).contains(at.x, at.y) {
+            if obstructs(LogicalRect::new(l.x, l.y, l.w, l.h)) {
                 return Some(false);
             }
         }
@@ -161,8 +177,15 @@ fn unobstructed(
         }
         let [x, y] = client.at;
         let [w, h] = client.size;
-        if LogicalRect::new(x, y, w, h).contains(at.x, at.y) {
-            if seen || client.address != win.address {
+        let area = LogicalRect::new(x, y, w, h);
+        if obstructs(area) {
+            if seen
+                || client.address != win.address
+                || !area.contains(at.x, at.y)
+                || evidence
+                    .iter()
+                    .any(|r| r.x < x || r.y < y || r.x + r.width > x + w || r.y + r.height > y + h)
+            {
                 return Some(false);
             }
             seen = true;
@@ -177,11 +200,12 @@ struct Guard<'a> {
     mon: &'a MonitorInfo,
     at: Cursor,
     cancel: &'a Cancellation,
-    started: Instant,
+    deadline: Instant,
+    evidence: &'a [LogicalRect],
 }
 impl Guard<'_> {
     fn read(&self, cmd: &str) -> Result<String, Error> {
-        if self.cancel.check().is_err() || self.started.elapsed() > Duration::from_secs(5) {
+        if self.cancel.check().is_err() || Instant::now() >= self.deadline {
             return Err(Error::Changed);
         }
         send_socket_request(self.ipc, cmd).map_err(|_| Error::Changed)
@@ -246,6 +270,7 @@ impl Guard<'_> {
                 self.mon,
                 self.win,
                 &self.at,
+                self.evidence,
             ) != Some(true)
         {
             return Err(Error::Changed);
@@ -260,7 +285,7 @@ impl Guard<'_> {
         if focused.as_ref() != Some(self.win)
             || focus_start.elapsed() > Duration::from_millis(2)
             || self.cancel.check().is_err()
-            || self.started.elapsed() > Duration::from_secs(5)
+            || Instant::now() >= self.deadline
         {
             return Err(Error::Changed);
         }
@@ -291,10 +316,12 @@ pub fn dispatch(
     rect: LogicalRect,
     gesture: Gesture,
     cancel: &Cancellation,
-    mut verify: impl FnMut(Option<LogicalRect>) -> Option<bool>,
+    task: Option<TaskStep>,
+    mut verify: impl FnMut(Option<LogicalRect>, bool) -> Option<bool>,
 ) -> Result<Option<bool>, Error> {
     let point = point(win, mon, rect).ok_or(Error::Changed)?;
     let (ipc, _) = resolve_hyprland_sockets().map_err(|_| Error::Unavailable)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
     let guard = Guard {
         ipc: &ipc,
         win,
@@ -304,9 +331,20 @@ pub fn dispatch(
             y: mon.y as f64 + point.y as f64,
         },
         cancel,
-        started: Instant::now(),
+        deadline: task.as_ref().map_or(deadline, |s| deadline.min(s.deadline)),
+        evidence: task.as_ref().map_or(&[], |s| s.evidence.as_slice()),
     };
     let origin = guard.cursor()?;
+    if let Some(last) = task.as_ref().and_then(|s| s.previous) {
+        let (x, y) = last.center();
+        let expected = Cursor {
+            x: f64::from(mon.x) + x.round(),
+            y: f64::from(mon.y) + y.round(),
+        };
+        if !origin.near(&expected, 1.5) {
+            return Err(Error::Changed);
+        }
+    }
     std::thread::sleep(Duration::from_millis(70));
     guard.check(&origin, false)?;
     wire::perform(socket(&ipc)?, point, gesture, |moved| {
@@ -314,13 +352,33 @@ pub fn dispatch(
             std::thread::sleep(Duration::from_millis(80));
         }
         let hud = guard.check(&origin, moved)?;
-        guard.verify(&origin, moved, || verify(hud))?;
+        guard.verify(&origin, moved, || verify(hud, false))?;
         guard.check(&origin, moved).map(|_| ())
     })?;
-    std::thread::sleep(Duration::from_millis(160));
-    Ok(if let Ok(hud) = guard.check(&origin, true) {
-        verify(hud)
-    } else {
-        None
-    })
+    // Document reflow may leave the pre-click percentage visible for a few
+    // frames. Wait for presentation without sending another input event.
+    let settle_ms = if task.is_some() { 500 } else { 160 };
+    for _ in 0..(settle_ms / 20) {
+        std::thread::sleep(Duration::from_millis(20));
+        if !guard.still(&origin, true) {
+            return Ok(None);
+        }
+    }
+    let Ok(hud) = guard.check(&origin, true) else {
+        return Ok(None);
+    };
+    let mut result = None;
+    // Keep checking for user input during post-click OCR as well. Never
+    // allow a stale observation to serve as the next gesture's precondition.
+    if guard
+        .verify(&origin, true, || {
+            result = verify(hud, true);
+            Some(result.is_some())
+        })
+        .is_err()
+        || guard.check(&origin, true).is_err()
+    {
+        return Ok(None);
+    }
+    Ok(result)
 }

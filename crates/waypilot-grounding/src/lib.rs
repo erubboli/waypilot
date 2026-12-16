@@ -1,5 +1,6 @@
 pub mod accessibility;
 pub mod marks;
+mod wordcraft;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -183,7 +184,7 @@ fn run_single_tesseract_tsv(
                 psm,
                 "-c",
                 // Sparse UI labels can have the opposite polarity to the page.
-                if psm == "11" {
+                if psm != "6" {
                     "tessedit_do_invert=1"
                 } else {
                     "tessedit_do_invert=0"
@@ -756,13 +757,65 @@ pub fn inspect_session<B: CaptureBackend>(
     hud_exclusion: Option<LogicalRect>,
     cancel: &Cancellation,
 ) -> Result<GroundingSnapshot, GroundingError> {
+    region_snapshot(session, window, monitor, hud_exclusion, cancel, false)
+}
+
+/// Recheck fixed ribbon and status bar landmarks, not changing document text.
+pub fn inspect_wordcraft_chrome(
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+    hud: Option<LogicalRect>,
+    cancel: &Cancellation,
+) -> Result<GroundingSnapshot, GroundingError> {
+    if !is_wordcraft(&window.app_id)
+        || !waypilot_core::policy::SensitiveShield::default()
+            .evaluate_window(window)
+            .is_allowed()
+    {
+        return Err(GroundingError::Protected);
+    }
+    region_snapshot(
+        &mut CaptureSession::new(GrimRegion),
+        window,
+        monitor,
+        hud,
+        cancel,
+        true,
+    )
+}
+pub fn is_wordcraft(app: &str) -> bool {
+    matches!(
+        app,
+        "ai.storyteller.wordcraft" | "ai.storyteller.wordcraft.nightly-v1"
+    )
+}
+
+fn region_snapshot<B: CaptureBackend>(
+    session: &mut CaptureSession<B>,
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+    hud_exclusion: Option<LogicalRect>,
+    cancel: &Cancellation,
+    chrome_only: bool,
+) -> Result<GroundingSnapshot, GroundingError> {
     let started = Instant::now();
     let frame = session.sample(window.bounds, cancel)?;
     let (w, h) = frame.size();
     let gray = rgb_to_ocr_grayscale(frame.pixels());
-    let (mut raw_words, cached_tiles, total_tiles) =
-        run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
-    raw_words.extend(ribbon_words(&gray, w, h, cancel)?);
+    let (mut raw_words, cached_tiles, total_tiles) = if chrome_only {
+        (
+            wordcraft::ribbon(&gray, w, h, window.bounds.width, cancel)?,
+            0,
+            1,
+        )
+    } else {
+        let (mut words, cached, total) = run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
+        words.extend(ribbon_words(&gray, w, h, cancel)?);
+        (words, cached, total)
+    };
+    if is_wordcraft(&window.app_id) {
+        wordcraft::refine(&gray, (w, h), window.bounds.width, &mut raw_words, cancel)?;
+    }
     cancel.check()?;
     let elements = finalize_words_to_elements(
         raw_words,
@@ -804,8 +857,9 @@ fn shared_snapshot(
     cancel.check()?;
     let (w, h) = frame.size();
     let gray = rgb_to_ocr_grayscale(frame.pixels());
-    let (words, cached_tiles, total_tiles) =
+    let (mut words, cached_tiles, total_tiles) =
         run_parallel_tiled_grayscale_ocr(cancel, &gray, (w, h))?;
+    words.extend(ribbon_words(&gray, w, h, cancel)?);
     cancel.check()?;
     let elements = finalize_words_to_elements(
         words,

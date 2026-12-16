@@ -7,6 +7,7 @@ fn live_fixture() -> (LiveTarget, WindowInfo) {
         .unwrap();
     (
         LiveTarget {
+            ribbon: Default::default(),
             pointer_scope: None,
             started: std::time::Instant::now(),
             address: win.address.clone(),

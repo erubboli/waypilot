@@ -131,6 +131,43 @@ fn cancellation_interrupts_pending_inference() {
 #[test]
 #[ignore = "requires GStreamer textoverlay, Liberation Sans and English Tesseract"]
 fn synthetic_window_to_grounded_guidance() {
+    let marked = synthetic_mark("text=EXPORT");
+    let token = Cancellation::default();
+    check_export(&marked, token);
+}
+
+#[test]
+#[ignore = "requires GStreamer textoverlay, Liberation Sans and English Tesseract"]
+fn model_can_only_prefill_a_confident_marked_tab() {
+    let marked = synthetic_mark("text=View");
+    for (confidence, extra, allowed) in [
+        (0.9, "", true),
+        (0.84, "", false),
+        (1., ",\"menu_path\":[\"View\"]", false),
+        (1., ",\"fallback_box_1000\":[1,2,100,200]", false),
+    ] {
+        let input = format!(
+            r#"{{"summary":"Zoom","steps":[{{"instruction":"Open View","target_element_id":1,"control_intent":"press","confidence":{confidence}{extra}}}]}}"#
+        );
+        let plan = Advice::parse(&input)
+            .unwrap()
+            .resolve(&marked, &Request::Codex(Default::default()));
+        let step = &plan.steps[0];
+        assert!(step.annotations.is_empty());
+        assert_eq!(
+            step.snapshot_target
+                .as_ref()
+                .is_some_and(|t| t.pointer_hint),
+            allowed
+        );
+        if allowed {
+            let target = step.snapshot_target.as_ref().unwrap();
+            assert_eq!(target.label.as_deref(), Some("View"));
+            assert!(target.proposal.is_none());
+        }
+    }
+}
+fn synthetic_mark(text: &str) -> MarkedFrame {
     let video = std::process::Command::new("gst-launch-1.0")
         .args([
             "-q",
@@ -141,7 +178,7 @@ fn synthetic_window_to_grounded_guidance() {
             "video/x-raw,width=640,height=360",
             "!",
             "textoverlay",
-            "text=EXPORT",
+            text,
             "font-desc=Liberation Sans 24",
             "auto-resize=false",
             "color=0xff000000",
@@ -160,7 +197,9 @@ fn synthetic_window_to_grounded_guidance() {
     assert!(video.status.success());
     let frame = waypilot_perception::Frame::rgb(640, 360, video.stdout).unwrap();
     let token = Cancellation::default();
-    let marked = MarkedFrame::observe(&frame, &token).unwrap();
+    MarkedFrame::observe(&frame, &token).unwrap()
+}
+fn check_export(marked: &MarkedFrame, token: Cancellation) {
     let (api, server) = server(vec![
         TAGS,
         SHOW,
@@ -173,7 +212,7 @@ fn synthetic_window_to_grounded_guidance() {
         elements: marked.elements(),
     };
     let reply = run(&token, api.infer("vision", input, &mut |_| {})).unwrap();
-    let plan = reply.resolve(&marked, &Request::Ollama("vision".into()));
+    let plan = reply.resolve(marked, &Request::Ollama("vision".into()));
     assert!(plan.steps[0].rationale.starts_with("Shared frame:"));
     assert!(plan.steps[1].rationale.starts_with("Verbal guidance only"));
     assert!(plan.steps.iter().all(|s| s.annotations.is_empty()));
@@ -183,7 +222,7 @@ fn synthetic_window_to_grounded_guidance() {
         target.proposal,
         Some(Proposal::Menus(vec!["Export".into(), "Images".into()]))
     );
-    let wrong=Advice::parse(r#"{"summary":"Test","steps":[{"instruction":"Other","target_element_id":1,"menu_path":["Other"],"confidence":1.0}]}"#).unwrap().resolve(&marked,&Request::Ollama("vision".into()));
+    let wrong=Advice::parse(r#"{"summary":"Test","steps":[{"instruction":"Other","target_element_id":1,"menu_path":["Other"],"confidence":1.0}]}"#).unwrap().resolve(marked,&Request::Ollama("vision".into()));
     assert!(
         wrong.steps[0]
             .snapshot_target

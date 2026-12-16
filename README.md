@@ -167,7 +167,7 @@ During a shared Manual walkthrough, **Scroll in app…** works independently of 
 
 Both reviews expire after 18 seconds. The app, options or initial position must still match when you approve. Neither operation uses pointer injection, captures an extra screenshot or sends choices to a provider. The foreground app can differ from the shared window; check the name before approving.
 
-## Try one Wayland pointer gesture (experimental)
+## Local pointer and Wordcraft tasks (experimental)
 
 Use this **separate local region mode** for a native Wayland app that lacks accessible controls. It uses `grim` and English Tesseract, not the portal or a model. Region capture can include overlapping content. Use a trusted, non-sensitive test window with no overlays and one unrotated monitor.
 
@@ -184,7 +184,15 @@ target/debug/waypilot gui --virtual-pointer
 
 Waypilot checks the focused window, output, cursor, clients, layers and fresh OCR before moving and again before the gesture. It refuses uncertain targets and checks the label afterward when the same window is still available. A changed label is not proof of task completion. A new gesture requires a new lookup. Cursor movement during verification, a key received by the HUD, `Esc` or `waypilot stop` can interrupt pending work, but cannot recall dispatched input. Hyprland IPC checks and Wayland delivery are not atomic; pop-ups and physical keys delivered to another app may be invisible to Waypilot.
 
-Pointer mode cannot be combined with demo, startup scans, ChatGPT or Ollama. Portal frames and loaded screenshots never supply pointer targets. No keyboard injection, drag or automatic multi-click sequence is supported.
+**Switch without restarting.** `--virtual-pointer` starts locally and remains incompatible with demo, startup scans and provider flags. On a supported compositor, use **Back to guidance** to leave pointer mode. Select ChatGPT before sharing or start with `gui --provider codex`. In Manual mode ask “Open View in Wordcraft and zoom to 150%”. If the model identifies an eligible marked control with high confidence, **Stop sharing · copy “View” to Locate** transfers only the OCR label to the local input field. This does not use the clipboard, capture a region or move the pointer. Once the share closes, choose **Local pointer**, check the focused window and press Enter. If no suggestion appears, stop sharing and enter the label yourself. No portal coordinates, model-supplied action sequence or loaded screenshot can authorize input.
+
+### Wordcraft: open View and zoom to 150%
+
+1. Use the native English Wordcraft window with a non-sensitive document. Keep the ribbon and bottom-right zoom percentage visible. For this task start at 100%, 110%, 120%, 130% or 140%.
+2. In **Local pointer**, locate `View`. A unique, high-confidence tab with other recognized tabs on the same row can be clicked once. Other supported tabs include Home, Insert, Draw, Design, Layout, References, Mailings and Review.
+3. **Click once** and **Approve View → 150% zoom** are different choices. The latter authorizes just this display change in the reviewed window: open View if needed, then at most five Zoom In clicks. The whole task is limited to six clicks and 25 seconds. Each increase must show exactly ten more percentage points in the status bar. If the readout cannot be verified, the task stops rather than retrying.
+
+Leave the mouse still and release modifiers before approval. Move the mouse to interrupt, press Esc in the HUD or run `waypilot stop`. Global keyboard interruption is not available. A partially completed task can leave a tab open or a different zoom level; use Wordcraft’s zoom controls to change it back.
 
 ## Inspect controls without a screenshot
 

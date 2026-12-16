@@ -130,6 +130,7 @@ pub struct Runtime {
 }
 
 struct LiveTarget {
+    ribbon: Arc<std::sync::OnceLock<pointer::ribbon::Ribbon>>,
     pointer_scope: Option<(WindowInfo, MonitorInfo)>,
     started: std::time::Instant,
     address: String,
@@ -484,7 +485,9 @@ impl Runtime {
         exclusion: Option<LogicalRect>,
         pointer: bool,
     ) {
+        let ribbon = Arc::new(std::sync::OnceLock::new());
         let target = LiveTarget {
+            ribbon: ribbon.clone(),
             pointer_scope: pointer.then(|| (window.clone(), monitor.clone())),
             started: std::time::Instant::now(),
             address: window.address.clone(),
@@ -497,9 +500,18 @@ impl Runtime {
             thread::sleep(Duration::from_millis(35));
             cancel.check()?;
             let snapshot = if pointer {
-                waypilot_grounding::inspect_region_ocr_cancellable(
+                let snapshot = waypilot_grounding::inspect_region_ocr_cancellable(
                     &window, &monitor, exclusion, cancel,
-                )?
+                )?;
+                let lookup = LocalLookup {
+                    window,
+                    monitor,
+                    label: query.trim().into(),
+                };
+                if let Some(proof) = pointer::ribbon::observe(&lookup, &snapshot) {
+                    let _ = ribbon.set(proof);
+                }
+                snapshot
             } else {
                 inspect_live_cancellable(&window, &monitor, exclusion, cancel)?
             };
