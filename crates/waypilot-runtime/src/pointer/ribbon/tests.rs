@@ -47,7 +47,9 @@ fn stale_approval_cannot_start_a_zoom_task() {
 }
 fn check_approval(xwayland: bool) {
     use crate::{LiveTarget, Runtime};
-    let (mut t, s) = fixture();
+    let (mut t, mut s) = fixture();
+    t.window.bounds.width = 1500.;
+    s.elements[3].overlay_bounds.x += 500.;
     t.window.xwayland = xwayland;
     let mut ctx = synthetic_desktop_context();
     ctx.demo_mode = false;
@@ -95,6 +97,11 @@ fn check_approval(xwayland: bool) {
     assert_eq!(task.zoom_start(), Some(100));
     assert_eq!(task.zoom_target(), Some(150));
     assert!(task.task_only());
+    let mut narrow = runtime.pointer_review(&ctx, goal).unwrap();
+    narrow.target.window.bounds.width = 984.;
+    assert_eq!(narrow.zoom_start(), None);
+    assert!(narrow.zoom_blocker().unwrap().contains("wider"));
+    assert!(task.zoom_blocker().is_none());
     assert!(runtime.zoom_blocker(&ctx, goal).is_none());
     assert!(runtime.pointer_review(&ctx, "View").is_none());
     assert!(
