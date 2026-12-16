@@ -117,7 +117,7 @@ Waypilot keeps the original goal and up to three recent instructions with feedba
 
 **Continuous…** opens a separate confirmation. **Allow 3 automatic OpenAI requests** permits up to three changed frames, their OCR labels, the goal and recent instructions to go to OpenAI through Codex without another preview. The permission applies only to this walkthrough and window share for at most five minutes. Animations and unrelated changes can trigger requests. Do not use this mode on sensitive content. The compact HUD shows **AUTO · CLOUD** and **Stop auto** while active.
 
-Both modes stop after three rechecks, five minutes, a 60-second watch timeout or a failed request. **Stop auto** cancels the current automatic request and returns to manual guidance. Manual navigation, a new question, pausing, a window-close check, the shield or ending the share also disarms automatic requests. **Esc** stops sharing. No mode clicks controls or types for you.
+Both modes stop after three rechecks, five minutes, a 60-second watch timeout or a failed request. **Stop auto** cancels the current automatic request and returns to manual guidance. Manual navigation, a new question, pausing, a window-close check, the shield or ending the share also disarms automatic requests. **Esc** stops sharing. Neither mode grants permission to operate the desktop.
 
 ## Move Waypilot out of the way
 
@@ -130,6 +130,16 @@ On Wayland layer-shell, **Move** (`Ctrl+Shift+M`) cycles between top center, bot
 For both ChatGPT and Ollama, the HUD highlights the current step on a **snapshot**, not live video. Teal outlines a label found by OCR. Amber outlines a model estimate. Previous and Next change the highlight without another upload. A step without a validated target has no picture.
 
 For a matched label, Waypilot can also offer **Find “label” in app · title**. Check the named window before pressing it: this is a separate local accessibility search in the focused application, which may differ from the shared window. No screenshot is taken or transmitted. Only one enabled, exact label match in a complete AT-SPI scan gets a three-second click-through ring. Its position comes from the live widget, never from the shared frame. If the app is unsupported or the result is ambiguous, use the snapshot instead. If a verified control is under the HUD on the same output, Waypilot moves to a clear anchor when one is available. It never guesses a desktop position from a portal screenshot.
+
+## Let Waypilot open menus
+
+In **Manual** mode, share a trusted native Wayland app with a traditional menu bar. Try “Show me where Export is under File. Start with the File menu.” When the model suggests a menu path anchored to a recognized label, **Review menu navigation** checks the named foreground window through AT-SPI. It does not use portal pixels as click coordinates. The focused app may differ from the shared app.
+
+1. Check the app, title, window address, amber highlight and proposed route. If they do not match your intent, choose **Skip**.
+2. **Open menus once** authorizes that route only. Waypilot can expand up to three named menus. It checks each newly exposed menu and stops before a command, missing item or ambiguous match. If Export is a command, it stays unselected.
+3. Move the pointer away to interrupt navigation, use **Stop navigation**, or press **Esc** in the HUD to end sharing. Stopping cannot undo an already dispatched menu expansion. Use **Continue** for another observation.
+
+This is not general pointer or keyboard automation. Only native menu branches with supported accessibility actions are eligible. The application must expose its menu bar and children, and report expansion or newly visible items. Web menus, unsupported toolkits and unverified targets remain guidance-only. The focus and cursor checks run between actions; Waypilot can detect keyboard input in its own HUD, not all keystrokes in other applications. No menu approval starts a model request.
 
 ## Inspect controls without a screenshot
 

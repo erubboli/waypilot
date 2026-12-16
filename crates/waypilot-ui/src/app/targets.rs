@@ -1,20 +1,26 @@
+mod navigation;
 use super::{SessionPhase, Share, UiState, query_live_desktop_context, truncate_str};
 use gtk4::{gdk, gio, glib, prelude::*};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use waypilot_core::{annotations::Annotation, worker::Cancellation};
 use waypilot_runtime::LocalLookup;
+use waypilot_runtime::menus;
 
 pub(super) struct TargetPanel {
     picture: gtk4::Picture,
     find: gtk4::Button,
     step: Option<(u64, usize)>,
     search: Option<Search>,
+    nav: navigation::Controls,
 }
 
 struct Search {
     target: LocalLookup,
     cancel: Cancellation,
     result: Option<Option<Annotation>>,
+    review: Option<menus::Review>,
+    running: bool,
+    route: Vec<String>,
 }
 impl Drop for Search {
     fn drop(&mut self) {
@@ -33,10 +39,12 @@ impl TargetPanel {
         ));
         let find = gtk4::Button::new();
         find.set_visible(false);
-        find.set_tooltip_text(Some("Search the named app locally using accessibility only. This does not identify the shared window or send another frame."));
+        find.set_tooltip_text(Some("Check the named app locally. A verified menu can be opened only after a separate approval. This never identifies the portal window."));
         parent.append(&picture);
         parent.append(&find);
+        let nav = navigation::Controls::new(parent);
         Self {
+            nav,
             picture,
             find,
             step: None,
@@ -77,6 +85,10 @@ impl UiState {
             .and_then(|plan| plan.steps.get(state.current_step_idx))
             .and_then(|step| step.snapshot_target.as_ref());
         let key = target.map(|_| (state.generation(), state.current_step_idx));
+        let has_route = target.is_some_and(|t| !t.menu_path.is_empty());
+        let eligible = self.session.mode() == waypilot_runtime::Mode::Manual
+            && !self.session.watching()
+            && self.session.goal() == Some(self.entry.text().as_str());
         let panel = &mut self.targets;
         if panel.step != key {
             panel.step = key;
@@ -97,9 +109,19 @@ impl UiState {
                 panel.picture.set_paintable(None::<&gdk::Texture>);
             }
         }
-        if panel.search.as_ref().map(|s| &s.target) != lookup.as_ref() {
+        if panel
+            .search
+            .as_ref()
+            .is_some_and(|s| s.cancel.check().is_err())
+            || panel.search.as_ref().map(|s| &s.target) != lookup.as_ref()
+            || (!eligible && panel.search.as_ref().is_some_and(|s| !s.route.is_empty()))
+        {
             panel.search = None;
         }
+        if !panel.search.as_ref().is_some_and(|s| s.running) {
+            self.session.end_navigation();
+        }
+        panel.nav.render(panel.search.as_ref());
         panel.find.set_visible(lookup.is_some());
         let target = lookup?;
         let action = format!(
@@ -109,11 +131,25 @@ impl UiState {
             truncate_str(&target.window.title, 25)
         );
         let Some(search) = &panel.search else {
-            panel.find.set_label(&action);
+            if eligible && has_route {
+                panel
+                    .find
+                    .set_label(&format!("Review menu navigation · {action}"));
+            } else {
+                panel.find.set_label(&action);
+            }
             panel.find.set_sensitive(true);
             return None;
         };
         panel.find.set_sensitive(false);
+        if search.running {
+            panel.find.set_label("Navigating menus · Esc stops");
+            return None;
+        }
+        if search.review.is_some() {
+            panel.find.set_label("Verified menu · approval required");
+            return search.result.clone().flatten();
+        }
         match &search.result {
             None => panel
                 .find
@@ -122,9 +158,11 @@ impl UiState {
                 .find
                 .set_label("No unique accessible match · snapshot only"),
             Some(Some(cue)) => {
-                panel
-                    .find
-                    .set_label("Local accessibility match · highlighted for 3 seconds");
+                panel.find.set_label(if search.route.is_empty() {
+                    "Local accessibility match · highlighted for 3 seconds"
+                } else {
+                    "No verified menu action · highlight only"
+                });
                 return Some(cue.clone());
             }
         }
@@ -132,6 +170,7 @@ impl UiState {
     }
 
     pub(super) fn connect_lookup(state: &Rc<RefCell<Self>>) {
+        Self::connect_navigation(state);
         let weak = Rc::downgrade(state);
         state.borrow().targets.find.connect_clicked(move |_| {
             let Some(state) = weak.upgrade() else { return };
@@ -140,8 +179,13 @@ impl UiState {
             let Some(target) = s.local_lookup() else {
                 return;
             };
+            let route = s.menu_route();
             let cancel = Cancellation::default();
+            s.status_notice = None;
             s.targets.search = Some(Search {
+                route: route.clone(),
+                review: None,
+                running: false,
                 target: target.clone(),
                 cancel: cancel.clone(),
                 result: None,
@@ -156,8 +200,24 @@ impl UiState {
                     if current().as_ref() != Some(&target) {
                         return None;
                     }
-                    let cue = target.search(&worker)?;
-                    (current().as_ref() == Some(&target)).then_some(cue)
+                    let review =
+                        if !route.is_empty() && route[0].eq_ignore_ascii_case(&target.label) {
+                            menus::review(&target.window, &target.monitor, &route, &worker)
+                        } else {
+                            None
+                        };
+                    let cue = if let Some(ticket) = &review {
+                        Annotation {
+                            id: "menu-preview".into(),
+                            label: target.label.clone(),
+                            target_bounds: ticket.bounds(),
+                            confidence: 1.,
+                            kind: waypilot_core::annotations::AnnotationKind::MenuPreview,
+                        }
+                    } else {
+                        target.search(&worker)?
+                    };
+                    (current().as_ref() == Some(&target)).then_some((cue, review))
                 })
                 .await
                 .ok()
@@ -171,22 +231,41 @@ impl UiState {
                     let Some(target) = s.local_lookup() else {
                         return;
                     };
-                    let cue = result.filter(|_| s.overlay.pin_to_monitor(&target.monitor.name));
+                    let (cue, review) =
+                        match result.filter(|_| s.overlay.pin_to_monitor(&target.monitor.name)) {
+                            Some((hit, review)) => (Some(hit), review),
+                            None => (None, None),
+                        };
                     if let Some(hit) = &cue {
                         s.dock.avoid_control(&target.monitor, hit.target_bounds);
                     }
                     if let Some(search) = &mut s.targets.search {
                         search.result = Some(cue);
+                        search.review = review;
                     }
                     s.sync_widgets();
                 }
-                glib::timeout_future(Duration::from_secs(3)).await;
+                let reviewing = weak.upgrade().is_some_and(|st| {
+                    st.borrow()
+                        .targets
+                        .search
+                        .as_ref()
+                        .is_some_and(|s| s.review.is_some())
+                });
+                glib::timeout_future(Duration::from_secs(if reviewing { 18 } else { 3 })).await;
                 if cancel.check().is_ok()
                     && let Some(state) = weak.upgrade()
                 {
                     let mut s = state.borrow_mut();
-                    s.targets.search = None;
-                    s.sync_widgets();
+                    if !s
+                        .targets
+                        .search
+                        .as_ref()
+                        .is_some_and(|search| search.running)
+                    {
+                        s.targets.search = None;
+                        s.sync_widgets();
+                    }
                 }
             });
         });

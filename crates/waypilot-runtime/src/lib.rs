@@ -45,6 +45,7 @@ mod walkthrough;
 mod watch;
 pub use lookup::LocalLookup;
 pub use walkthrough::Prompt;
+pub use waypilot_grounding::accessibility::menus;
 pub use waypilot_providers::Feedback;
 pub use waypilot_providers::Request;
 
@@ -119,6 +120,7 @@ pub struct Runtime {
     walk: Option<walkthrough::Walkthrough>,
     watch: Option<watch::Watch>,
     automation: Option<Automation>,
+    navigation: Option<Cancellation>,
     baseline: Option<Arc<LumaGrid>>,
 }
 
@@ -137,7 +139,29 @@ pub enum Resume {
 }
 
 impl Runtime {
+    pub fn begin_navigation(&mut self, cancel: Cancellation) -> bool {
+        if cancel.check().is_err()
+            || self.mode() != Mode::Manual
+            || self.watching()
+            || self.state.phase != SessionPhase::Guiding
+            || self.walk.is_none()
+            || self.state.mode != waypilot_core::session::OperatingMode::GuidanceOnly
+        {
+            return false;
+        }
+        self.navigation = Some(cancel);
+        self.state.mode = waypilot_core::session::OperatingMode::SupervisedInteraction;
+        true
+    }
+    pub fn end_navigation(&mut self) {
+        if let Some(token) = self.navigation.take() {
+            token.cancel();
+        }
+        self.state.mode = waypilot_core::session::OperatingMode::GuidanceOnly;
+    }
+
     pub fn pause(&mut self) -> bool {
+        self.end_navigation();
         self.end_mode();
         self.state.pause()
     }
@@ -184,15 +208,18 @@ impl Runtime {
     }
 
     pub fn prev_step(&mut self) -> bool {
+        self.end_navigation();
         self.end_mode();
         self.state.prev_step()
     }
     pub fn next_step(&mut self) -> bool {
+        self.end_navigation();
         self.end_mode();
         self.state.next_step()
     }
 
     fn discard_work(&mut self) {
+        self.end_navigation();
         self.automation = None;
         self.stop_watching();
         self.walk = None;

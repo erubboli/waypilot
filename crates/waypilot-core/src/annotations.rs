@@ -8,6 +8,8 @@ use crate::context::LogicalRect;
 pub enum AnnotationKind {
     /// Pulsing target ring highlighting an interactive control.
     Ring,
+    /// One-shot supervised menu navigation awaiting explicit approval.
+    MenuPreview,
     /// Directional pointer arrow aimed at the target control center.
     Arrow { from_offset: (f64, f64) },
     /// Numbered step indicator badge.

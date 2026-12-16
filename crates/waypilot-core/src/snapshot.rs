@@ -36,6 +36,7 @@ impl Thumbnail {
         SnapshotTarget {
             thumbnail: self.clone(),
             label,
+            menu_path: Vec::new(),
             rect: [
                 left.saturating_sub(5),
                 top.saturating_sub(5),
@@ -52,6 +53,8 @@ pub struct SnapshotTarget {
     rect: [u32; 4],
     /// Only local OCR marks supply names. Estimated boxes have no search label.
     pub label: Option<String>,
+    /// Suggested names only. Never an authorization or a desktop coordinate.
+    pub menu_path: Vec<String>,
 }
 impl std::fmt::Debug for SnapshotTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

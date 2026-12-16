@@ -369,7 +369,10 @@ impl UiState {
                 self.status_dot.add_css_class("wp-dot-guiding");
                 self.phase_chip.add_css_class("wp-state-chip-guiding");
                 self.phase_chip.set_text(
-                    if self.session.mode() == waypilot_runtime::Mode::Continuous {
+                    if session.mode == waypilot_core::session::OperatingMode::SupervisedInteraction
+                    {
+                        "OPENING MENUS"
+                    } else if self.session.mode() == waypilot_runtime::Mode::Continuous {
                         if self.codex {
                             "AUTO · CLOUD"
                         } else {
@@ -1050,6 +1053,22 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     }
 
     // Keyboard controller (`Esc`, `Ctrl+D`, `Ctrl+Tab`, `Ctrl+O`, `?` / `F1`, `Ctrl+Q`)
+    // Yield a running route before handling any other HUD keyboard command.
+    let yield_keys = gtk4::EventControllerKey::new();
+    yield_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let weak = Rc::downgrade(&state);
+    yield_keys.connect_key_pressed(move |_, _, _, _| {
+        if let Some(st) = weak.upgrade() {
+            let mut s = st.borrow_mut();
+            if s.session.state().mode
+                == waypilot_core::session::OperatingMode::SupervisedInteraction
+            {
+                s.cancel_navigation();
+            }
+        }
+        glib::Propagation::Proceed
+    });
+    pill_win.add_controller(yield_keys);
     let key_ctrl = gtk4::EventControllerKey::new();
     {
         let st = Rc::clone(&state);

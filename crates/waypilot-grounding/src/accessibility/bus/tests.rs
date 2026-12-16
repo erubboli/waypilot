@@ -16,7 +16,25 @@ impl Drop for Daemon {
     }
 }
 
+type Calls = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+use std::sync::atomic::Ordering::SeqCst;
+struct MenuAction(Calls);
+#[zbus::interface(name = "org.a11y.atspi.Action")]
+impl MenuAction {
+    fn get_actions(&self) -> Vec<(String, String, String)> {
+        vec![("click".into(), String::new(), String::new())]
+    }
+    fn do_action(&self, index: i32) -> bool {
+        if index != 0 {
+            return false;
+        }
+        self.0.fetch_add(1, SeqCst);
+        true
+    }
+}
+
 struct Node {
+    calls: Calls,
     role: Role,
     name: String,
     children: Vec<(String, OwnedObjectPath)>,
@@ -28,7 +46,22 @@ impl Node {
         self.role as u32
     }
     fn get_state(&self) -> StateSet {
-        StateSet::new(State::Visible | State::Showing | State::Enabled | State::Focused)
+        let mut states =
+            StateSet::new(State::Visible | State::Showing | State::Enabled | State::Focused);
+        let depth = match self.name.as_str() {
+            "Export" | "Delete" => 1,
+            "PDF" => 2,
+            _ => 0,
+        };
+        if self.calls.load(SeqCst) < depth {
+            states.remove(State::Showing);
+        }
+        if self.role == Role::Menu
+            && self.calls.load(SeqCst) >= if self.name == "File" { 1 } else { 2 }
+        {
+            states.insert(State::Expanded);
+        }
+        states
     }
     fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
         self.children.clone()
@@ -78,7 +111,9 @@ fn private_registry_selects_only_unique_pid_and_title() {
             .unwrap();
         let client = connect().build().await.unwrap();
         let peer = service.unique_name().unwrap().to_string();
+        let calls = Calls::default();
         let node = |role, name: &str, children: &[&str]| Node {
+            calls: calls.clone(),
             role,
             name: name.to_string(),
             children: children
@@ -94,12 +129,22 @@ fn private_registry_selects_only_unique_pid_and_title() {
             ),
             (
                 "/app",
-                node(Role::Application, "", &["/editor", "/second", "/third"]),
+                node(
+                    Role::Application,
+                    "",
+                    &["/editor", "/second", "/third", "/window"],
+                ),
             ),
             (
                 "/editor",
                 node(Role::Frame, "Editor", &["/button", "/password", "/editor"]),
             ),
+            ("/window", node(Role::Frame, "Document", &["/bar"])),
+            ("/bar", node(Role::MenuBar, "", &["/file", "/button"])),
+            ("/file", node(Role::Menu, "File", &["/export", "/delete"])),
+            ("/export", node(Role::Menu, "Export", &["/pdf"])),
+            ("/delete", node(Role::MenuItem, "Delete", &[])),
+            ("/pdf", node(Role::MenuItem, "PDF", &[])),
             ("/second", node(Role::Frame, "Duplicate", &[])),
             ("/third", node(Role::Frame, "Duplicate", &[])),
             ("/button", node(Role::Button, "Settings", &[])),
@@ -111,7 +156,18 @@ fn private_registry_selects_only_unique_pid_and_title() {
         ] {
             server.at(path, object).await.unwrap();
         }
-        for path in ["/button", "/password", "/nested"] {
+        for path in ["/file", "/export", "/delete", "/pdf", "/button"] {
+            server.at(path, MenuAction(calls.clone())).await.unwrap();
+        }
+        for path in [
+            "/button",
+            "/password",
+            "/nested",
+            "/file",
+            "/export",
+            "/delete",
+            "/pdf",
+        ] {
             server.at(path, Component).await.unwrap();
         }
         let ctx = synthetic_desktop_context();
@@ -134,6 +190,42 @@ fn private_registry_selects_only_unique_pid_and_title() {
             meta.description.as_ref().unwrap().as_untrusted(),
             "Open settings"
         );
+        win.title = "Document".into();
+        let route = vec!["File".to_owned(), "Export".to_owned(), "PDF".to_owned()];
+        let review = || menus::review_on(&client, &win, &mon, &route);
+        assert!(
+            menus::review_on(&client, &win, &mon, &["Settings".to_owned()])
+                .await
+                .is_none()
+        );
+        let cancelled = review().await.unwrap();
+        assert_eq!(cancelled.run(&|| false).await, menus::Outcome::Stopped);
+        assert_eq!(calls.load(SeqCst), 0);
+        let interrupted = review().await.unwrap();
+        assert_eq!(
+            interrupted.run(&|| calls.load(SeqCst) == 0).await,
+            menus::Outcome::Stopped
+        );
+        assert_eq!(
+            calls.swap(0, SeqCst),
+            1,
+            "no second expansion after loss of focus"
+        );
+        let delete = menus::review_on(&client, &win, &mon, &["File".into(), "Delete".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            delete.run(&|| true).await,
+            menus::Outcome::StoppedBeforeCommand(1)
+        );
+        assert_eq!(calls.swap(0, SeqCst), 1, "never activate the Delete item");
+        assert!(menus::review_on(&client, &win, &mon, &[]).await.is_none());
+        let approved = review().await.unwrap();
+        assert_eq!(
+            approved.run(&|| true).await,
+            menus::Outcome::StoppedBeforeCommand(2)
+        );
+        assert_eq!(calls.load(SeqCst), 2);
         win.title = "Duplicate".into();
         assert_eq!(
             scan_bus(&client, &win, &mon, None).await.unwrap().0,

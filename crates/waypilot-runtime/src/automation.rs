@@ -45,7 +45,8 @@ impl Runtime {
         self.automation.as_ref().map_or(0, |run| run.remaining)
     }
     pub fn enable_mode(&mut self, mode: Mode, sample: WindowSample) {
-        if mode == Mode::Manual
+        if self.navigation.is_some()
+            || mode == Mode::Manual
             || self.state.phase != SessionPhase::Guiding
             || self.walk.is_none()
             || self.baseline.is_none()
