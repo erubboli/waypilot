@@ -1,5 +1,5 @@
-//! One-shot visual change hint. No OCR, provider request or progress claim here.
-use super::{Runtime, SessionPhase};
+//! Local change detection against the last successful provider observation.
+use super::{Cancellation, GroundingError, Runtime, RuntimeError, SessionPhase};
 use std::{
     sync::mpsc,
     thread,
@@ -7,40 +7,53 @@ use std::{
 };
 use waypilot_perception::pipewire::{LumaGrid as Grid, WindowSample};
 
-fn difference(first: &Grid, other: &Grid) -> usize {
-    if first.size != other.size {
-        return Grid::LEN;
+// Require a settled changed region, not a completely static screen. Small menus
+// can occupy less than 1% of the image while unrelated content keeps animating.
+const MIN_CELLS: usize = 12;
+fn settled(base: &Grid, last: &Grid, now: &Grid) -> bool {
+    if last.size != now.size {
+        return false;
     }
-    first
-        .samples
+    if base.size != now.size {
+        return true;
+    }
+    base.samples
         .iter()
-        .zip(&other.samples)
-        .filter(|(a, b)| a.abs_diff(**b) > 24)
+        .zip(&last.samples)
+        .zip(&now.samples)
+        .filter(|((a, b), c)| a.abs_diff(**c) > 10 && a.abs_diff(**b) > 10 && b.abs_diff(**c) <= 8)
+        .take(MIN_CELLS)
         .count()
+        == MIN_CELLS
 }
 
-#[derive(Default)]
-struct Detector {
-    baseline: Option<Grid>,
-    previous: Option<Grid>,
-}
-impl Detector {
-    fn observe(&mut self, grid: Grid) -> bool {
-        let Some(start) = &self.baseline else {
-            self.baseline = Some(grid);
-            return false;
-        };
-        // Ignore a blinking caret and require two consecutive settled observations.
-        if difference(start, &grid) < Grid::LEN / 100 {
-            self.previous = None;
-            return false;
+/// Allow an in-flight compositor update to arrive. The final check uses the
+/// actual decoded sample: a menu can close between the poll and the frame pull.
+pub(super) fn wait_for_change(
+    sample: &WindowSample,
+    base: &Grid,
+    cancel: &Cancellation,
+) -> Result<Grid, RuntimeError> {
+    let mut previous = sample.luma_grid().map_err(GroundingError::from)?;
+    for _ in 0..16 {
+        for _ in 0..6 {
+            cancel.check()?;
+            thread::sleep(Duration::from_millis(20));
         }
-        let stable = self
-            .previous
-            .as_ref()
-            .is_some_and(|last| difference(last, &grid) <= Grid::LEN / 1000);
-        self.previous = Some(grid);
-        stable
+        let now = sample.luma_grid().map_err(GroundingError::from)?;
+        if settled(base, &previous, &now) {
+            return Ok(now);
+        }
+        previous = now;
+    }
+    Err(RuntimeError::Unchanged)
+}
+
+pub(super) fn verify(base: &Grid, candidate: &Grid, decoded: &Grid) -> Result<(), RuntimeError> {
+    if settled(base, candidate, decoded) {
+        Ok(())
+    } else {
+        Err(RuntimeError::Unchanged)
     }
 }
 
@@ -59,6 +72,9 @@ impl Runtime {
         if self.walk.is_none() || self.state.phase != SessionPhase::Guiding || self.watching() {
             return;
         }
+        let Some(base) = self.baseline.clone() else {
+            return;
+        };
         let (stop, rx) = mpsc::channel();
         let (tx, changed) = mpsc::channel();
         self.watch = Some(Watch {
@@ -67,17 +83,21 @@ impl Runtime {
         });
         thread::spawn(move || {
             let start = Instant::now();
-            let mut detector = Detector::default();
+            let mut previous = None;
             while start.elapsed() < Duration::from_secs(60) {
                 let Ok(grid) = sample.luma_grid() else {
                     return;
                 };
-                if detector.observe(grid) {
+                if previous
+                    .as_ref()
+                    .is_some_and(|last| settled(&base, last, &grid))
+                {
                     let _ = tx.send(());
                     return;
                 }
+                previous = Some(grid);
                 if !matches!(
-                    rx.recv_timeout(Duration::from_millis(600)),
+                    rx.recv_timeout(Duration::from_millis(350)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
                     return;
@@ -108,15 +128,34 @@ mod tests {
     }
     #[test]
     fn ignores_carets_noise_and_transient_changes() {
-        let mut detector = Detector::default();
-        assert!(!detector.observe(grid(0)));
         let mut caret = grid(0);
         caret.samples[..8].fill(255);
-        assert!(!detector.observe(caret));
-        for value in [10, 255, 0, 255, 100, 0, 100] {
-            assert!(!detector.observe(grid(value)));
+        assert!(!settled(&grid(0), &caret, &caret));
+        for (last, now) in [(10, 10), (0, 255), (255, 0), (255, 100)] {
+            assert!(!settled(&grid(0), &grid(last), &grid(now)));
         }
-        assert!(detector.observe(grid(102)));
+        assert!(settled(&grid(0), &grid(100), &grid(102)));
+    }
+    #[test]
+    fn small_menu_visible_before_arming_still_triggers_despite_unrelated_animation() {
+        let mut menu = grid(0);
+        menu.samples[50..74].fill(18);
+        let mut next = grid(0);
+        next.samples[50..74].fill(18);
+        next.samples[200..222].fill(255);
+        assert!(settled(&grid(0), &menu, &next));
+    }
+    #[test]
+    fn menu_closing_before_decode_cannot_replay_the_old_frame() {
+        assert!(matches!(
+            verify(&grid(0), &grid(255), &grid(0)),
+            Err(RuntimeError::Unchanged)
+        ));
+        assert!(matches!(
+            verify(&grid(0), &grid(0), &grid(0)),
+            Err(RuntimeError::Unchanged)
+        ));
+        assert!(verify(&grid(0), &grid(255), &grid(255)).is_ok());
     }
     #[test]
     fn pause_stop_and_navigation_discard_queued_hints() {

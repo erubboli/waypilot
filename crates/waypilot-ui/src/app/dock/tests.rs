@@ -40,6 +40,13 @@ fn compact_strip_releases_space_without_losing_the_prompt_or_sharing_indicator()
     );
     assert!(stop.is_mapped() && !entry.is_mapped());
     assert_eq!(brand.text(), "SHARING");
+    dock.task(true, true, false, false);
+    assert!(dock.watch.is_visible());
+    dock.task(true, true, true, false);
+    assert_eq!(dock.watch.label().unwrap(), "Stop watch");
+    dock.task(false, false, false, true);
+    assert!(!dock.watch.is_visible());
+    assert_eq!(dock.tuck.label().unwrap(), "Review frame");
     dock.change(false, true);
     assert_eq!(settle(), full);
     assert!(entry.is_mapped());

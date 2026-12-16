@@ -97,6 +97,36 @@ fn synthetic_source_negotiates_and_revokes_without_a_desktop() {
 }
 
 #[test]
+fn live_ticket_tracks_a_changed_source_and_decodes_the_same_observation() {
+    gst::init().unwrap();
+    let source = gst::ElementFactory::make("videotestsrc")
+        .property("is-live", true)
+        .property_from_str("pattern", "black")
+        .build()
+        .unwrap();
+    let control = source.clone();
+    let (stream, _finished) = WindowStream::start(move || Ok((source, None)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ticket = loop {
+        if let Ok(sample) = stream.snapshot() {
+            break sample;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(ticket.luma_grid().unwrap().samples.iter().all(|v| *v < 5));
+    control.set_property_from_str("pattern", "white");
+    while ticket.luma_grid().unwrap().samples[0] < 250 {
+        assert!(Instant::now() < deadline, "latest sample did not advance");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (frame, grid) = ticket.observation().unwrap();
+    assert_eq!(grid.size, frame.size());
+    assert!(grid.samples.iter().all(|v| *v >= 250));
+    assert!(frame.pixels().iter().all(|v| *v >= 250));
+}
+
+#[test]
 fn eos_invalidates_the_last_frame() {
     gst::init().unwrap();
     let source = gst::ElementFactory::make("videotestsrc")

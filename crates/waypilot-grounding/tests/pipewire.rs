@@ -42,16 +42,30 @@ fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
 #[test]
 #[ignore = "needs PipeWire tools, GStreamer textoverlay, fonts and English Tesseract"]
 fn isolated_pipewire_ocr() {
-    exercise_window(false);
+    exercise_window(Fixture::Text);
 }
 
 #[test]
 #[ignore = "needs PipeWire tools, GStreamer textoverlay, fonts and English Tesseract"]
 fn closed_source_revokes_the_last_frame() {
-    exercise_window(true);
+    exercise_window(Fixture::Close);
 }
 
-fn exercise_window(close_source: bool) {
+#[test]
+#[ignore = "needs PipeWire tools and GStreamer textoverlay"]
+fn shared_observations_advance_on_the_same_portal_ticket() {
+    exercise_window(Fixture::Changing);
+}
+
+enum Fixture {
+    Text,
+    Close,
+    Changing,
+}
+
+fn exercise_window(fixture: Fixture) {
+    let close_source = matches!(fixture, Fixture::Close);
+    let changing = matches!(fixture, Fixture::Changing);
     let runtime = tempfile::tempdir().unwrap();
     let dir = runtime.path();
     let _daemon = Process(
@@ -70,7 +84,11 @@ fn exercise_window(close_source: bool) {
             .args([
                 "-q",
                 "videotestsrc",
-                "pattern=white",
+                if changing {
+                    "pattern=blink"
+                } else {
+                    "pattern=white"
+                },
                 "is-live=true",
                 "!",
                 &caps,
@@ -116,6 +134,18 @@ fn exercise_window(close_source: bool) {
             .unwrap()
             .success()
     );
+    if changing {
+        // Keep the ticket across updates, just like a tucked one-shot watcher.
+        let ticket = until(|| stream.snapshot().ok());
+        let first = ticket.luma_grid().unwrap().samples[0];
+        until(|| (ticket.luma_grid().unwrap().samples[0].abs_diff(first) > 200).then_some(()));
+        let (frame, grid) = ticket.observation().unwrap();
+        assert_eq!(frame.size(), grid.size);
+        assert!(frame.pixels()[0].abs_diff(grid.samples[0]) < 5);
+        drop(stream);
+        until(|| finished.try_recv().unwrap()).unwrap();
+        return;
+    }
     for warm in [false, true] {
         let frame = until(|| stream.snapshot().ok()).decode().unwrap();
         assert_eq!(frame.size(), (width, 360));

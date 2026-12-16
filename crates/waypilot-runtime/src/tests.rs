@@ -133,6 +133,50 @@ fn approval_is_bound_to_one_preview_and_revoked_on_stop() {
 }
 
 #[test]
+fn stale_followups_never_reach_approval_or_advance_the_walkthrough() {
+    let mut runtime = Runtime::default();
+    let provider = || Request::Codex(Default::default());
+    runtime.show_demo(synthetic_guidance_plan("", (800., 600.)));
+    runtime.walk = runtime.prepare(Prompt::New("Export".into()), provider().label());
+    let original = Arc::new(LumaGrid {
+        size: (320, 180),
+        samples: [50; LumaGrid::LEN],
+    });
+    runtime.baseline = Some(original.clone());
+    for feedback in [Feedback::Continue, Feedback::Changed, Feedback::Stuck] {
+        runtime.start_turn(provider(), Prompt::Follow(feedback), move |_, base| {
+            if feedback == Feedback::Stuck {
+                assert!(base.is_none());
+                return Err(RuntimeError::WorkerExited);
+            }
+            let base = base.unwrap();
+            watch::verify(base, base, base)?;
+            panic!("reused a stale frame");
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            assert!(runtime.take_preview().is_none());
+            if let Some(result) = runtime.poll() {
+                break result;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        };
+        if feedback == Feedback::Stuck {
+            assert!(matches!(result, Err(RuntimeError::WorkerExited)));
+        } else {
+            assert!(matches!(result, Err(RuntimeError::Unchanged)));
+        }
+        assert_eq!(runtime.goal(), Some("Export"));
+        assert!(runtime.recent().is_empty());
+        assert!(Arc::ptr_eq(runtime.baseline.as_ref().unwrap(), &original));
+        assert!(!runtime.awaiting_approval());
+    }
+    runtime.sharing_ended();
+    assert!(runtime.baseline.is_none());
+}
+
+#[test]
 #[ignore = "requires English Tesseract"]
 fn followup_prepares_a_new_preview_but_never_inherits_approval() {
     let mut runtime = Runtime::default();
@@ -143,8 +187,19 @@ fn followup_prepares_a_new_preview_but_never_inherits_approval() {
     let current = runtime.state.active_plan.as_ref().unwrap().steps[1]
         .instruction
         .clone();
-    runtime.start_turn(provider, Prompt::Follow(Feedback::Changed), || {
-        Ok(waypilot_perception::Frame::rgb(320, 180, vec![255; 320 * 180 * 3]).unwrap())
+    runtime.baseline = Some(Arc::new(LumaGrid {
+        size: (320, 180),
+        samples: [0; LumaGrid::LEN],
+    }));
+    runtime.start_turn(provider, Prompt::Follow(Feedback::Changed), |_, base| {
+        assert!(base.is_some());
+        Ok((
+            waypilot_perception::Frame::rgb(320, 180, vec![255; 320 * 180 * 3]).unwrap(),
+            LumaGrid {
+                size: (320, 180),
+                samples: [255; LumaGrid::LEN],
+            },
+        ))
     });
     assert!(runtime.state.active_plan.is_none());
     assert_eq!(runtime.goal(), Some("Export"));

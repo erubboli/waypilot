@@ -141,6 +141,12 @@ impl WindowSample {
         self.read_latest(Layout::unpack)
     }
 
+    /// Bind the change baseline to the same buffer used for inference, even if
+    /// another PipeWire frame arrives during decoding.
+    pub fn observation(self) -> Result<(Frame, LumaGrid), StreamError> {
+        self.read_latest(|layout, data| Ok((layout.unpack(data)?, layout.grid(data)?)))
+    }
+
     /// Sample directly from the mapped buffer without allocating a full RGB frame.
     pub fn luma_grid(&self) -> Result<LumaGrid, StreamError> {
         self.read_latest(Layout::grid)

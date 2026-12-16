@@ -197,7 +197,7 @@ impl UiState {
     }
 
     fn apply_context(&mut self, next_ctx: DesktopContext) {
-        if self.context_stale {
+        if self.context_stale && self.session.goal().is_none() {
             self.status_notice = None;
         }
         self.context_stale = false;
@@ -366,6 +366,8 @@ impl UiState {
                 self.phase_chip.add_css_class("wp-state-chip-guiding");
                 self.phase_chip.set_text(if self.session.watching() {
                     "WATCHING"
+                } else if self.session.goal().is_some() && self.status_notice.is_some() {
+                    "CHECK HUD"
                 } else {
                     "GUIDING"
                 });
@@ -1050,7 +1052,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
                 s.sync_widgets();
             }
             if let Some(result) = s.session.poll() {
-                s.status_notice = result.err().map(|err| format!("Inspection error: {err}"));
+                s.status_notice = result.err().map(|err| err.to_string());
                 s.sync_widgets();
             }
             glib::ControlFlow::Continue

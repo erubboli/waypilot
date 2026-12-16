@@ -1,5 +1,6 @@
 //! Headless session orchestration shared by desktop frontends.
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use waypilot_grounding::{
     Cancellation, GroundingError, build_grounded_guidance, clear_ephemeral_tile_cache,
     inspect_live_cancellable, inspect_png_cancellable,
 };
+use waypilot_perception::pipewire::LumaGrid;
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +23,10 @@ pub enum RuntimeError {
     Grounding(#[from] GroundingError),
     #[error(transparent)]
     Inference(#[from] waypilot_providers::ProviderError),
+    #[error(
+        "No visible change in the shared window. Nothing sent. If a dialog opened separately, share that window. Use I’m stuck to retry the same view."
+    )]
+    Unchanged,
     #[error("Inspection worker exited")]
     WorkerExited,
 }
@@ -66,6 +72,7 @@ struct Pending {
     model: Option<String>,
     preview: Option<mpsc::Receiver<Preview>>,
     approval: Option<mpsc::Sender<()>>,
+    observed: Option<mpsc::Receiver<LumaGrid>>,
 }
 
 impl Drop for Pending {
@@ -81,6 +88,7 @@ pub struct Runtime {
     live_target: Option<LiveTarget>,
     walk: Option<walkthrough::Walkthrough>,
     watch: Option<watch::Watch>,
+    baseline: Option<Arc<LumaGrid>>,
 }
 
 struct LiveTarget {
@@ -156,6 +164,7 @@ impl Runtime {
     fn discard_work(&mut self) {
         self.stop_watching();
         self.walk = None;
+        self.baseline = None;
         self.pending = None;
         self.live_target = None;
     }
@@ -223,8 +232,16 @@ impl Runtime {
         prompt: Prompt,
         sample: waypilot_perception::pipewire::WindowSample,
     ) {
-        self.start_turn(provider, prompt, move || {
-            sample.decode().map_err(GroundingError::from)
+        self.start_turn(provider, prompt, move |cancel, base| {
+            let candidate = base
+                .map(|grid| watch::wait_for_change(&sample, grid, cancel))
+                .transpose()?;
+            cancel.check()?;
+            let (frame, grid) = sample.observation().map_err(GroundingError::from)?;
+            if let (Some(base), Some(candidate)) = (base, candidate) {
+                watch::verify(base, &candidate, &grid)?;
+            }
+            Ok((frame, grid))
         });
     }
 
@@ -232,20 +249,43 @@ impl Runtime {
         &mut self,
         mut provider: Request,
         prompt: Prompt,
-        load: impl FnOnce() -> Result<waypilot_perception::Frame, GroundingError> + Send + 'static,
+        load: impl FnOnce(
+            &Cancellation,
+            Option<&LumaGrid>,
+        ) -> Result<(waypilot_perception::Frame, LumaGrid), RuntimeError>
+        + Send
+        + 'static,
     ) {
+        let previous = match prompt {
+            Prompt::New(_) => None,
+            Prompt::Follow(_) => self.baseline.clone(),
+        };
+        let require_change = matches!(
+            prompt,
+            Prompt::Follow(Feedback::Continue | Feedback::Changed)
+        );
+        let compare = if require_change {
+            previous.clone()
+        } else {
+            None
+        };
         let name = provider.label();
         let Some(walk) = self.prepare(prompt, name.clone()) else {
             return;
         };
         let context = walk.clone();
+        let (observed, baseline) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         self.start(move |cancel| {
             cancel.check()?;
             if context.goal.trim().is_empty() || context.goal.chars().count() > 4096 {
                 return Err(waypilot_providers::ProviderError::Question.into());
             }
-            let frame = load()?;
+            if require_change && compare.is_none() {
+                return Err(RuntimeError::Unchanged);
+            }
+            let (frame, grid) = load(cancel, compare.as_deref())?;
+            let _ = observed.send(grid);
             let marked = waypilot_grounding::marks::MarkedFrame::observe(&frame, cancel)?;
             drop(frame);
             cancel.check()?;
@@ -263,6 +303,8 @@ impl Runtime {
             )?)
         });
         if let Some(pending) = self.pending.as_mut() {
+            self.baseline = previous;
+            pending.observed = Some(baseline);
             self.walk = Some(walk);
             pending.model = Some(name);
             pending.preview = Some(rx);
@@ -348,6 +390,7 @@ impl Runtime {
             model: None,
             preview: None,
             approval: None,
+            observed: None,
         });
         thread::spawn(move || {
             if cancel.check().is_ok() {
@@ -365,12 +408,14 @@ impl Runtime {
             Err(TryRecvError::Disconnected) => Err(RuntimeError::WorkerExited),
         };
         let generation = pending.generation;
+        let observed = pending.observed.as_ref().and_then(|rx| rx.try_recv().ok());
         self.pending = None;
         if generation != self.state.generation() || self.state.phase != SessionPhase::Thinking {
             return None;
         }
         Some(match result {
             Ok(plan) => {
+                self.baseline = observed.map(Arc::new);
                 self.state.apply_plan(generation, plan);
                 Ok(())
             }

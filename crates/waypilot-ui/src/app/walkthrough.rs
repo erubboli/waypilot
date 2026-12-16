@@ -82,6 +82,12 @@ impl UiState {
             same_goal && !self.context_stale,
             self.session.watching(),
         );
+        self.dock.task(
+            active && self.session.state().phase == SessionPhase::Guiding,
+            same_goal && !self.context_stale,
+            self.session.watching(),
+            self.session.awaiting_approval(),
+        );
         let history = self.session.recent();
         let show = active && self.session.awaiting_approval() && !history.is_empty();
         ui.history.set_visible(show);
@@ -119,7 +125,7 @@ impl UiState {
                 self.follow(Feedback::Changed);
             } else {
                 self.status_notice =
-                    Some("Watch ended without a stable change. Use Continue to check now.".into());
+                    Some("No change detected. If the menu or dialog is missing from the shared window, share it separately.".into());
                 self.sync_widgets();
             }
         }
@@ -165,12 +171,14 @@ impl UiState {
                 }
             });
         }
-        let weak = Rc::downgrade(state);
-        s.walkthrough.watch.connect_clicked(move |_| {
-            if let Some(st) = weak.upgrade() {
-                st.borrow_mut().toggle_watch();
-            }
-        });
+        for button in [&s.walkthrough.watch, &s.dock.watch] {
+            let weak = Rc::downgrade(state);
+            button.connect_clicked(move |_| {
+                if let Some(st) = weak.upgrade() {
+                    st.borrow_mut().toggle_watch();
+                }
+            });
+        }
         let weak = Rc::downgrade(state);
         s.walkthrough.done.connect_clicked(move |_| {
             if let Some(st) = weak.upgrade() {
