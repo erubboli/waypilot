@@ -445,7 +445,7 @@ impl UiState {
             SessionPhase::Thinking => {
                 self.status_dot.add_css_class("wp-dot-idle");
                 self.phase_chip.set_text(if self.session.pointer_pending() {
-                    "POINTER"
+                    "RUNNING"
                 } else if self.session.pending_model().is_some() {
                     if self.session.mode() == waypilot_runtime::Mode::Continuous {
                         if self.codex {
@@ -561,8 +561,11 @@ impl UiState {
             SessionPhase::Thinking => {
                 show_drawer = true;
                 if self.session.pointer_pending() {
-                    self.guidance_summary
-                        .set_text("Approved pointer task · local region");
+                    self.guidance_summary.set_text(
+                        self.status_notice
+                            .as_deref()
+                            .unwrap_or("Starting approved task · checking the window"),
+                    );
                     self.step_detail_label
                         .set_text("Checking each target and result. Move the mouse or press Esc here to stop.");
                 } else if self.session.mode() == waypilot_runtime::Mode::Continuous {
@@ -616,7 +619,15 @@ impl UiState {
                         self.step_nav_box
                             .set_visible(self.session.goal().is_none() || plan.steps.len() > 1);
                     } else {
-                        self.step_detail_label.set_text(if plan.provider_label=="local/wordcraft" {"Task ended. No further input is authorized."}else{"Tip: Click the target chip above (or press Ctrl+Tab) to switch target windows, or refine your search term."});
+                        if plan.provider_label == "local/wordcraft" {
+                            self.phase_chip.set_text("TASK ENDED");
+                            self.step_detail_label.set_text(
+                                "No more input will be sent. Press Review for a new task.",
+                            );
+                            self.pause_btn.set_visible(false);
+                        } else {
+                            self.step_detail_label.set_text("Tip: Click the target chip above (or press Ctrl+Tab) to switch target windows, or refine your search term.");
+                        }
                         self.step_nav_box.set_visible(false);
                     }
                 } else if let Some(notice) = &self.status_notice {
@@ -645,6 +656,7 @@ impl UiState {
             active_anns.push(cue);
         }
         self.render_pointer(&mut active_anns);
+        self.render_task_status();
         self.overlay.set_annotations(active_anns);
     }
 }
@@ -674,7 +686,7 @@ pub fn run_gui(options: GuiLaunchOptions) -> i32 {
     exit_code.into()
 }
 
-fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
+fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<UiState>> {
     let initial_ctx = if options.force_demo {
         synthetic_desktop_context()
     } else {
@@ -1210,6 +1222,10 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
                 }
                 s.sync_widgets();
             }
+            if let Some(message) = s.session.take_pointer_progress() {
+                s.status_notice = Some(message);
+                s.sync_widgets();
+            }
             if let Some(result) = s.session.poll() {
                 s.status_notice = result.err().map(|err| err.to_string());
                 s.sync_widgets();
@@ -1264,6 +1280,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     }
 
     pill_win.present();
+    state
 }
 
 /// Invalidate immediately, then query off the GTK thread. A newer push event

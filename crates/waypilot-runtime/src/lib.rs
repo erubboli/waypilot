@@ -105,6 +105,7 @@ fn await_consent(
 struct Pending {
     generation: u64,
     pointer: bool,
+    progress: Option<mpsc::Receiver<String>>,
     cancel: Cancellation,
     result: mpsc::Receiver<Completion>,
     model: Option<String>,
@@ -530,9 +531,12 @@ impl Runtime {
             cancel.check()?;
             let mut plan = build_grounded_guidance(label, &snapshot);
             if pointer && let LocalRequest::ZoomTo(percent) = request {
-                plan.summary = format!("Wordcraft · review zoom to {percent}%");
-                if let Some(step) = plan.steps.first_mut() {
-                    step.instruction = "Verify the highlighted View tab before approving".into();
+                plan.summary = format!("Wordcraft · zoom to {percent}%");
+                // OCR supplies evidence for the review, not instructions for
+                // the user to follow. Do not present a match as execution.
+                for step in &mut plan.steps {
+                    step.instruction = "No clicks sent".into();
+                    step.rationale = "Press Review to check the current window again".into();
                 }
             }
             Ok(plan)
@@ -551,6 +555,7 @@ impl Runtime {
         self.pending = Some(Pending {
             generation,
             pointer: false,
+            progress: None,
             cancel: cancel.clone(),
             result,
             model: None,
@@ -577,6 +582,9 @@ impl Runtime {
         };
         let generation = pending.generation;
         if pending.pointer {
+            // Keep the terminal outcome visible on subsequent focus changes,
+            // without retaining a resumable target or authorization.
+            self.live_target = None;
             self.state.mode = waypilot_core::session::OperatingMode::GuidanceOnly;
         }
         let observed = pending.observed.as_ref().and_then(|rx| rx.try_recv().ok());

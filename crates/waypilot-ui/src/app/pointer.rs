@@ -1,4 +1,6 @@
 //! Region mode, shared guidance and approval are three independent decisions.
+#[cfg(test)]
+mod tests;
 use super::{SessionPhase, Share, UiState};
 use gtk4::prelude::*;
 use std::{cell::RefCell, rc::Rc};
@@ -56,11 +58,13 @@ impl Panel {
         }
         let zoom = gtk4::Button::new();
         zoom.add_css_class("wp-action-btn");
+        // Put approval above the OCR details, not below the step controls.
+        // It is a separate button: Enter and Review never dispatch input.
+        card.append(&zoom);
         card.append(&description);
         card.append(&buttons);
-        card.append(&zoom);
         card.set_visible(false);
-        parent.append(&card);
+        parent.prepend(&card);
         Self {
             enabled,
             switch,
@@ -127,7 +131,7 @@ impl Panel {
     fn block_zoom(&mut self, reason: &str, goal: u16) {
         self.clear();
         self.description.set_text(reason);
-        self.zoom.set_label(&format!("Approve View → {goal}% zoom"));
+        self.zoom.set_label(&format!("Zoom to {goal}% unavailable"));
         self.zoom.set_visible(true);
         self.card.set_visible(true);
     }
@@ -135,14 +139,16 @@ impl Panel {
         let mut text = review.description();
         let start = review.zoom_start();
         if let Some(goal) = review.zoom_target() {
-            self.zoom.set_label(&format!("Approve View → {goal}% zoom"));
+            self.zoom
+                .set_label(&if start.is_some() && blocked.is_none() {
+                    format!("Approve & run · zoom to {goal}%")
+                } else {
+                    format!("Zoom to {goal}% unavailable")
+                });
         }
         if let (Some(percent), Some(goal)) = (start, review.zoom_target()) {
             let clicks = 1 + (goal - percent) / 10;
             text.push_str(&format!("\nOpen View if needed, then Zoom In from {percent}% to {goal}% in verified 10-point steps. Up to {clicks} clicks · 25 s · no retry. Move mouse to stop."));
-            if review.narrow_ribbon() {
-                text.push_str("\nNarrow window: maximize Wordcraft and locate View again if Zoom In is collapsed.");
-            }
         } else if let Some(reason) = blocked {
             text.push('\n');
             text.push_str(reason);
@@ -293,6 +299,28 @@ impl UiState {
             panel.show(review, blocked);
         }
     }
+    pub(super) fn render_task_status(&self) {
+        let Some(panel) = &self.pointer else {
+            return;
+        };
+        if !panel.card.is_visible() || !panel.zoom.is_visible() {
+            return;
+        }
+        let ready = panel.zoom.is_sensitive();
+        self.phase_chip.set_text(if ready {
+            "AWAITING APPROVAL"
+        } else {
+            "BLOCKED"
+        });
+        self.guidance_summary.set_text(if ready {
+            "No clicks sent. Choose Approve & run to start."
+        } else {
+            "Task not started. Check the reason above, then review again."
+        });
+        self.step_detail_label
+            .set_text(self.status_notice.as_deref().unwrap_or(""));
+        self.step_nav_box.set_visible(false);
+    }
     pub(super) fn connect_pointer(state: &Rc<RefCell<Self>>) {
         let s = state.borrow();
         let Some(panel) = &s.pointer else {
@@ -345,6 +373,8 @@ impl UiState {
                             .approve_wordcraft_zoom(review, &ctx, query.as_str()),
                     };
                     s.status_notice = result.err().map(|e| e.to_string());
+                } else if !s.session.pointer_pending() {
+                    s.status_notice=Some("Approval is no longer valid. Focus the intended window and press Review again.".into());
                 }
                 s.sync_widgets();
             });
@@ -374,7 +404,7 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     panel.block_zoom("Cannot verify the ribbon", 120);
     assert_eq!(
         panel.zoom.label().as_deref(),
-        Some("Approve View → 120% zoom")
+        Some("Zoom to 120% unavailable")
     );
     window.present();
     let loop_ = gtk4::glib::MainLoop::new(None, false);

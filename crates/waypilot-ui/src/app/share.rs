@@ -93,11 +93,11 @@ impl UiState {
         self.cloud_consent.set_visible(preview);
         self.cloud_preview.set_visible(preview);
         self.cloud_consent.set_sensitive(!blocked);
-        self.entry
-            .set_editable(!self.session.watching() && self.session.pending_model().is_none());
-        self.locate_btn.set_sensitive(
-            !active || (!self.session.watching() && self.session.pending_model().is_none()),
-        );
+        let can_submit = !self.session.pointer_pending()
+            && !self.session.watching()
+            && self.session.pending_model().is_none();
+        self.entry.set_editable(can_submit);
+        self.locate_btn.set_sensitive(can_submit);
         if !preview {
             self.cloud_preview
                 .set_paintable(None::<&gtk4::gdk::Texture>);

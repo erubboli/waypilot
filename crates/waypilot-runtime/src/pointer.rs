@@ -12,6 +12,12 @@ use waypilot_grounding::inspect_region_ocr_cancellable;
 pub use waypilot_hyprland::pointer::Gesture;
 use waypilot_hyprland::pointer::{self, Error};
 
+// In compact layouts the Zoom group can collapse into an unreviewed menu.
+// A positively identified pair of controls takes precedence over the hint.
+fn narrow_ribbon(width: f64, proof: Option<ribbon::Ribbon>) -> Option<&'static str> {
+    (width<1100. && !proof.is_some_and(|p|p.zoom_visible())).then_some("Make Wordcraft wider or maximize it, then press Review again. The narrow ribbon can hide Zoom In in a menu.")
+}
+
 #[derive(PartialEq)]
 pub struct PointerReview {
     zoom_target: Option<u16>,
@@ -50,16 +56,28 @@ impl PointerReview {
         self.ribbon.is_some() && self.target.label.eq_ignore_ascii_case("View")
     }
     pub fn zoom_start(&self) -> Option<u16> {
-        if !self.is_view_tab() {
+        if !self.is_view_tab() || self.zoom_blocker().is_some() {
             return None;
         }
         self.ribbon?.start(self.zoom_target?)
     }
-    pub fn narrow_ribbon(&self) -> bool {
-        self.target.window.bounds.width < 1100.
-            && self.ribbon.is_some_and(|proof| !proof.zoom_visible())
+    fn zoom_blocker(&self) -> Option<&'static str> {
+        let goal = self.zoom_target?;
+        let Some(proof) = self.ribbon else {
+            return Some(
+                "Could not verify View beside other ribbon tabs. Maximize Wordcraft and review again.",
+            );
+        };
+        if proof.start(goal).is_none() {
+            return Some(proof.zoom_blocker(goal));
+        }
+        narrow_ribbon(self.target.window.bounds.width, Some(proof))
     }
-    fn zoom(self, cancel: &Cancellation) -> Completion {
+    fn zoom(
+        self,
+        cancel: &Cancellation,
+        progress: std::sync::mpsc::SyncSender<String>,
+    ) -> Completion {
         let initial = self.ribbon.ok_or(Error::Changed)?;
         let goal = self.zoom_target.ok_or(Error::Changed)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
@@ -82,6 +100,16 @@ impl PointerReview {
         let done = ribbon::run(initial, goal, |before, step| {
             last_step = Some(step);
             let bounds = before.bounds(step)?;
+            let current = before.start(goal)?;
+            let message = match step {
+                ribbon::Step::View => {
+                    format!("Opening View · current zoom {current}% · goal {goal}%")
+                }
+                ribbon::Step::Increase => {
+                    format!("Zoom In · {current}% → {}% · goal {goal}%", current + 10)
+                }
+            };
+            let _ = progress.try_send(message);
             let mut next = None;
             let result = pointer::dispatch(
                 &self.target.window,
@@ -276,7 +304,7 @@ impl Runtime {
         let live = self.live_target.as_ref()?;
         let (window, _) = live.pointer_scope.as_ref()?;
         let plan = self.state.active_plan.as_ref()?;
-        let goal = LocalRequest::parse(query).zoom_target()?;
+        LocalRequest::parse(query).zoom_target()?;
         if self.state.phase != SessionPhase::Guiding
             || live.query != query
             || !waypilot_grounding::is_wordcraft(&window.app_id)
@@ -293,6 +321,11 @@ impl Runtime {
         if live.started.elapsed() > Duration::from_secs(30) {
             return Some("The 30-second review expired. Locate View again.");
         }
+        if live.ribbon.get().is_none()
+            && let Some(hint) = narrow_ribbon(window.bounds.width, None)
+        {
+            return Some(hint);
+        }
         if unique_bounds(plan, "View").is_none() {
             return Some("Need one clear View label. Uncover the ribbon and locate View again.");
         }
@@ -301,15 +334,7 @@ impl Runtime {
                 "Cannot verify the focused Wordcraft window and monitor. Locate View again.",
             );
         };
-        let Some(proof) = review.ribbon else {
-            return Some(
-                "Could not verify View beside other ribbon tabs. Maximize Wordcraft and locate View again.",
-            );
-        };
-        proof
-            .start(goal)
-            .is_none()
-            .then(|| proof.zoom_blocker(goal))
+        review.zoom_blocker()
     }
     pub fn pointer_pending(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.pointer)
@@ -340,7 +365,13 @@ impl Runtime {
         {
             return Err(Error::Changed);
         }
-        self.start_pointer(move |cancel| review.zoom(cancel))
+        let (tx, rx) = std::sync::mpsc::sync_channel(6);
+        self.start_pointer(move |cancel| review.zoom(cancel, tx))?;
+        self.pending.as_mut().ok_or(Error::Changed)?.progress = Some(rx);
+        Ok(())
+    }
+    pub fn take_pointer_progress(&self) -> Option<String> {
+        self.pending.as_ref()?.progress.as_ref()?.try_iter().last()
     }
     fn start_pointer(
         &mut self,
