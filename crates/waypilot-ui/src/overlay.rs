@@ -38,7 +38,9 @@ impl AnnotationOverlay {
             .application(app)
             .title("Waypilot Visual Guidance Overlay")
             .decorated(false)
-            .resizable(false)
+            // Let layer-shell's four-edge configure override GTK's 200×200
+            // natural size. A fixed window clips monitor-local reticles.
+            .resizable(true)
             .can_target(false)
             .focusable(false)
             .build();
@@ -119,6 +121,65 @@ impl AnnotationOverlay {
     pub fn close(&self) {
         self.window.close();
     }
+}
+
+#[test]
+#[ignore = "requires an isolated layer-shell compositor with a headless output"]
+fn ribbon_reticle_reaches_the_far_side_of_the_output() {
+    use gtk4::{gio, glib};
+    use waypilot_core::context::LogicalRect;
+    gtk4::init().unwrap();
+    let app = gtk4::Application::builder()
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let monitor = gtk4::gdk::Display::default()
+        .unwrap()
+        .monitors()
+        .item(0)
+        .unwrap()
+        .downcast::<gtk4::gdk::Monitor>()
+        .unwrap();
+    let name = monitor.connector().unwrap();
+    assert!(name.starts_with("HEADLESS-"));
+    let geometry = monitor.geometry();
+    let theme = OmarchyTheme::default();
+    let css = gtk4::CssProvider::new();
+    css.load_from_string(&theme.to_gtk_css());
+    gtk4::style_context_add_provider_for_display(
+        &monitor.display(),
+        &css,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+    let overlay = AnnotationOverlay::new(&app, theme);
+    assert!(overlay.pin_to_monitor(&name));
+    let mut cue = Annotation {
+        id: "view".into(),
+        label: "View".into(),
+        kind: AnnotationKind::ActionPreview,
+        confidence: 0.95,
+        target_bounds: LogicalRect::new(f64::from(geometry.width() - 150), 81., 32., 12.),
+    };
+    let settle = || {
+        let main = glib::MainLoop::new(None, false);
+        let done = main.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(800), move || done.quit());
+        main.run();
+    };
+    for kind in [AnnotationKind::Ring, AnnotationKind::ActionPreview] {
+        cue.kind = kind;
+        overlay.set_annotations(vec![cue.clone()]);
+        settle();
+        let area = &overlay.drawing_area;
+        assert!(area.is_mapped());
+        assert_eq!(
+            (area.width(), area.height()),
+            (geometry.width(), geometry.height())
+        );
+        overlay.set_annotations(vec![]);
+        assert!(!area.is_mapped());
+    }
+    overlay.close();
 }
 
 fn apply_empty_input_region(window: &gtk4::Window) {
