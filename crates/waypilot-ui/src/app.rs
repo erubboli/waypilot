@@ -1,5 +1,6 @@
 mod automation;
 mod dock;
+mod pointer;
 mod share;
 mod shortcuts;
 mod targets;
@@ -30,6 +31,7 @@ use crate::overlay::AnnotationOverlay;
 #[derive(Debug, Clone, Default)]
 pub struct GuiLaunchOptions {
     pub force_demo: bool,
+    pub virtual_pointer: bool,
     pub ollama_model: Option<String>,
     pub codex: bool,
     pub auto_start_demo_overlay: bool,
@@ -101,6 +103,7 @@ struct UiState {
     walkthrough: walkthrough::Panel,
     auto: automation::Controls,
     targets: targets::TargetPanel,
+    pointer: Option<pointer::Panel>,
     step_counter_label: gtk4::Label,
     screenshot_box: gtk4::Box,
     screenshot_picture: gtk4::Picture,
@@ -329,8 +332,13 @@ impl UiState {
 
         let hud_exclusion = self.dock.exclusion(mon.logical_bounds());
 
-        self.session
-            .inspect_live(query.into(), win, mon, hud_exclusion);
+        if self.pointer.is_some() {
+            self.session
+                .inspect_pointer_region(query.into(), win, mon, hud_exclusion);
+        } else {
+            self.session
+                .inspect_live(query.into(), win, mon, hud_exclusion);
+        }
         self.sync_widgets();
     }
 
@@ -401,32 +409,33 @@ impl UiState {
             }
             SessionPhase::Thinking => {
                 self.status_dot.add_css_class("wp-dot-idle");
-                self.phase_chip
-                    .set_text(if self.session.pending_model().is_some() {
-                        if self.session.mode() == waypilot_runtime::Mode::Continuous {
-                            if self.codex {
-                                if self.session.preview_caption().is_some()
-                                    && !self.session.awaiting_approval()
-                                {
-                                    "CLOUD · SENDING"
-                                } else {
-                                    "AUTO · CHECKING"
-                                }
+                self.phase_chip.set_text(if self.session.pointer_pending() {
+                    "POINTER"
+                } else if self.session.pending_model().is_some() {
+                    if self.session.mode() == waypilot_runtime::Mode::Continuous {
+                        if self.codex {
+                            if self.session.preview_caption().is_some()
+                                && !self.session.awaiting_approval()
+                            {
+                                "CLOUD · SENDING"
                             } else {
-                                "AUTO · LOCAL"
+                                "AUTO · CHECKING"
                             }
-                        } else if self.session.awaiting_approval() {
-                            "REVIEW"
-                        } else if self.session.retaking() {
-                            "RETAKING"
-                        } else if self.codex {
-                            "CLOUD"
                         } else {
-                            "OLLAMA"
+                            "AUTO · LOCAL"
                         }
+                    } else if self.session.awaiting_approval() {
+                        "REVIEW"
+                    } else if self.session.retaking() {
+                        "RETAKING"
+                    } else if self.codex {
+                        "CLOUD"
                     } else {
-                        "SCANNING"
-                    });
+                        "OLLAMA"
+                    }
+                } else {
+                    "SCANNING"
+                });
             }
             SessionPhase::Sharing => {
                 self.status_dot.add_css_class("wp-dot-guiding");
@@ -434,7 +443,11 @@ impl UiState {
             }
             SessionPhase::Idle => {
                 self.status_dot.add_css_class("wp-dot-idle");
-                self.phase_chip.set_text("READY");
+                self.phase_chip.set_text(if self.pointer.is_some() {
+                    "POINTER · LOCAL"
+                } else {
+                    "READY"
+                });
             }
         }
 
@@ -512,7 +525,12 @@ impl UiState {
             }
             SessionPhase::Thinking => {
                 show_drawer = true;
-                if self.session.mode() == waypilot_runtime::Mode::Continuous {
+                if self.session.pointer_pending() {
+                    self.guidance_summary
+                        .set_text("One approved pointer gesture · local region");
+                    self.step_detail_label
+                        .set_text("Rechecking the label and focus. Esc cancels pending input.");
+                } else if self.session.mode() == waypilot_runtime::Mode::Continuous {
                     self.guidance_summary.set_text(if self.codex {
                         "Automatic request · OpenAI via Codex"
                     } else {
@@ -593,6 +611,7 @@ impl UiState {
         if let Some(cue) = self.render_targets() {
             active_anns.push(cue);
         }
+        self.render_pointer(&mut active_anns);
         self.overlay.set_annotations(active_anns);
     }
 }
@@ -750,7 +769,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     prompt_bar.append(&entry);
     prompt_bar.append(&locate_btn);
     let share_btn = gtk4::Button::with_label("Share window");
-    share_btn.set_visible(!options.force_demo);
+    share_btn.set_visible(!options.force_demo && !options.virtual_pointer);
     share_btn.set_tooltip_text(Some(
         "Share one window via PipeWire. Scan UI reads the latest frame locally.",
     ));
@@ -797,6 +816,22 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     drawer_revealer_box.append(&guidance_summary);
     drawer_revealer_box.append(&step_detail_label);
     let targets = targets::TargetPanel::new(&drawer_revealer_box);
+    let pointer = (options.virtual_pointer
+        && !options.force_demo
+        && options.ollama_model.is_none()
+        && !options.codex
+        && anchored
+        && waypilot_hyprland::pointer::advertised())
+    .then(|| pointer::Panel::new(&drawer_revealer_box));
+    if options.virtual_pointer {
+        let note = gtk4::Label::new(Some(if pointer.is_some() {
+            "Local screen region · overlaps visible · type one exact label to review"
+        } else {
+            "Pointer unavailable · guidance only. Check waypilot doctor."
+        }));
+        note.add_css_class("wp-drawer-detail");
+        body.append(&note);
+    }
     drawer_revealer_box.append(&step_nav_box);
     let pause_btn = gtk4::Button::with_label("Pause");
     pause_btn.add_css_class("wp-ghost-btn");
@@ -906,6 +941,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         walkthrough,
         auto,
         targets,
+        pointer,
         step_counter_label,
         screenshot_box,
         screenshot_picture,
@@ -918,6 +954,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         shortcuts::install(&state);
     }
     UiState::connect_lookup(&state);
+    UiState::connect_pointer(&state);
     UiState::connect_walkthrough(&state);
     UiState::connect_automation(&state);
     state.borrow_mut().check_shield();
@@ -1060,7 +1097,11 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     yield_keys.connect_key_pressed(move |_, _, _, _| {
         if let Some(st) = weak.upgrade() {
             let mut s = st.borrow_mut();
-            if s.session.state().mode
+            if s.session.pointer_pending() {
+                s.session.clear_annotations();
+                s.status_notice = Some("Pointer request interrupted.".into());
+                s.sync_widgets();
+            } else if s.session.state().mode
                 == waypilot_core::session::OperatingMode::SupervisedInteraction
             {
                 s.cancel_navigation();

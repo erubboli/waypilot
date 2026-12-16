@@ -39,6 +39,7 @@ pub struct DoctorReport {
     pub tesseract_ocr_present: bool,
     pub atspi_bus_launcher_present: bool,
     pub layer_shell_lib_present: bool,
+    pub virtual_pointer_advertised: bool,
     pub recommended_interaction_tier: String,
     pub omarchy: OmarchyEcosystemStatus,
     pub warnings: Vec<String>,
@@ -156,10 +157,11 @@ pub fn run_doctor() -> DoctorReport {
         .map(str::to_string)
         .collect();
 
-    let recommended_interaction_tier = if portals.remote_desktop {
-        "Tier 1 (AT-SPI2) -> Tier 3 (XDG RemoteDesktop Portal)".into()
+    let virtual_pointer_advertised = hyprland_socket_reachable && crate::pointer::advertised();
+    let recommended_interaction_tier = if virtual_pointer_advertised {
+        "AT-SPI2 first; optional virtual pointer advertised (permission not tested)".into()
     } else {
-        "Tier 1 (AT-SPI2 Semantic Actions) -> Tier 2 (Hyprland-gated Wayland Virtual Input)".into()
+        "AT-SPI2 only; no verified Hyprland virtual pointer available".into()
     };
 
     let mut warnings = Vec::new();
@@ -198,6 +200,7 @@ pub fn run_doctor() -> DoctorReport {
         tesseract_ocr_present,
         atspi_bus_launcher_present,
         layer_shell_lib_present,
+        virtual_pointer_advertised,
         recommended_interaction_tier,
         omarchy: OmarchyEcosystemStatus {
             is_omarchy,

@@ -1,6 +1,7 @@
 pub mod doctor;
 pub mod events;
 pub mod ipc;
+pub mod pointer;
 
 #[cfg(test)]
 mod tests {

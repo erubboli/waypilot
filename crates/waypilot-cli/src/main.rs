@@ -54,6 +54,9 @@ enum Commands {
         /// Enable Ask Ollama with a local vision model during explicit window sharing.
         #[arg(long, value_name = "MODEL", conflicts_with_all = ["demo", "show_demo_overlay"])]
         ollama: Option<String>,
+        /// Offer one approved pointer gesture at an exact local region label (Hyprland only).
+        #[arg(long,conflicts_with_all=["demo","provider","ollama","show_demo_overlay"])]
+        virtual_pointer: bool,
         /// Immediately scan the active window and display grounded reticles on startup.
         #[arg(long, alias = "scan")]
         show_demo_overlay: bool,
@@ -164,12 +167,18 @@ fn main() -> ExitCode {
             demo,
             provider,
             ollama,
+            virtual_pointer,
             show_demo_overlay,
         }) => {
+            if cli.demo && virtual_pointer {
+                eprintln!("Virtual pointer is unavailable in demo mode.");
+                return ExitCode::from(2);
+            }
             let code = run_gui(GuiLaunchOptions {
                 force_demo: demo,
                 ollama_model: ollama,
                 codex: provider.is_some(),
+                virtual_pointer,
                 auto_start_demo_overlay: show_demo_overlay,
             });
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))

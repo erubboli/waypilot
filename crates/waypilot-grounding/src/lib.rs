@@ -601,6 +601,15 @@ pub fn inspect_region_ocr(
     window: &WindowInfo,
     monitor: &MonitorInfo,
 ) -> Result<GroundingSnapshot, GroundingError> {
+    inspect_region_ocr_cancellable(window, monitor, None, &Cancellation::default())
+}
+
+pub fn inspect_region_ocr_cancellable(
+    window: &WindowInfo,
+    monitor: &MonitorInfo,
+    exclusion: Option<LogicalRect>,
+    cancel: &Cancellation,
+) -> Result<GroundingSnapshot, GroundingError> {
     if !waypilot_core::policy::SensitiveShield::default()
         .evaluate_window(window)
         .is_allowed()
@@ -611,8 +620,8 @@ pub fn inspect_region_ocr(
         &mut CaptureSession::new(GrimRegion),
         window,
         monitor,
-        None,
-        &Cancellation::default(),
+        exclusion,
+        cancel,
     )
 }
 

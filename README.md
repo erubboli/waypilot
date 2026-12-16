@@ -167,6 +167,25 @@ During a shared Manual walkthrough, **Scroll in app…** works independently of 
 
 Both reviews expire after 18 seconds. The app, options or initial position must still match when you approve. Neither operation uses pointer injection, captures an extra screenshot or sends choices to a provider. The foreground app can differ from the shared window; check the name before approving.
 
+## Try one Wayland pointer gesture (experimental)
+
+Use this **separate local region mode** for a native Wayland app that lacks accessible controls. It uses `grim` and English Tesseract, not the portal or a model. Region capture can include overlapping content. Use a trusted, non-sensitive test window with no overlays and one unrotated monitor.
+
+```bash
+target/debug/waypilot doctor --json
+target/debug/waypilot gui --virtual-pointer
+```
+
+`virtual_pointer_advertised` reports whether Hyprland exposes the protocol, not whether it will accept a gesture. Discovery does not create a virtual device. Waypilot does not change compositor permissions or try a different input method on failure.
+
+1. Focus the app and enter one exact visible label, for example `Preview`. Do not use quotes or a natural-language question. Choose **Locate**.
+2. Check the foreground app, title, address and amber target. OCR locates text; it **cannot establish what a click will do**. Move Waypilot clear of the target. If the match is wrong, use **Clear** or `Esc`.
+3. Within 30 seconds of starting the scan, explicitly choose **Wheel down once**, **Wheel up once**, or **Click once**. Click is offered only for the supported navigation/display button names. Do not hold modifiers or mouse buttons. The pointer moves to the label and stays there, even if the subsequent action is cancelled.
+
+Waypilot checks the focused window, output, cursor, clients, layers and fresh OCR before moving and again before the gesture. It refuses uncertain targets and checks the label afterward when the same window is still available. A changed label is not proof of task completion. A new gesture requires a new lookup. Cursor movement during verification, a key received by the HUD, `Esc` or `waypilot stop` can interrupt pending work, but cannot recall dispatched input. Hyprland IPC checks and Wayland delivery are not atomic; pop-ups and physical keys delivered to another app may be invisible to Waypilot.
+
+Pointer mode cannot be combined with demo, startup scans, ChatGPT or Ollama. Portal frames and loaded screenshots never supply pointer targets. No keyboard injection, drag or automatic multi-click sequence is supported.
+
 ## Inspect controls without a screenshot
 
 Build with `cargo build -p waypilot-cli`, then run the following and focus a non-sensitive test application before the delay expires:
