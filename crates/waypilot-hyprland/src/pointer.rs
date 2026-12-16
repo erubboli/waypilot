@@ -43,6 +43,10 @@ pub enum Error {
         "Cannot confirm the notification area is empty. Wait for notifications to clear, then locate the control again."
     )]
     Notifications,
+    #[error(
+        "Cannot verify one matching foreground window. Unpin it, close duplicate windows and locate again."
+    )]
+    Identity,
     #[error("The focused window changed or Hyprland did not confirm focus within 2 ms.")]
     Focus,
     #[error("The cursor moved or the compositor did not position it on the target.")]
@@ -84,8 +88,11 @@ pub fn advertised() -> bool {
 
 fn point(win: &WindowInfo, mon: &MonitorInfo, rect: LogicalRect) -> Option<Point> {
     let screen = mon.logical_bounds();
-    if win.xwayland
-        || win.address.is_empty()
+    // The pixels are from a compositor region, not an X11 client buffer.
+    // Applying output scale again here would move the pointer off the label.
+    if win.address.is_empty()
+        || win.app_id.trim().is_empty()
+        || win.app_id.eq_ignore_ascii_case("unknown")
         || win.pid.is_none_or(|id| id <= 0)
         || win.title.trim().is_empty()
         || !SensitiveShield::default().evaluate_window(win).is_allowed()
@@ -146,6 +153,42 @@ struct Client {
     size: [f64; 2],
     workspace: Workspace,
     pinned: bool,
+    xwayland: Option<bool>,
+    pid: Option<i32>,
+    monitor: Option<i32>,
+    class: Option<String>,
+    title: Option<String>,
+}
+
+// X11 clients can supply their own class, title and PID. Never take those
+// as authority: bind the review to the same mapped Hyprland surface too.
+fn check_xwayland_client(clients: &[Client], window: &WindowInfo) -> Result<(), Error> {
+    let mut peers = clients.iter().filter(|c| {
+        c.address == window.address
+            || (c.mapped
+                && !c.hidden
+                && c.workspace.id == window.workspace.id
+                && c.pid == window.pid
+                && c.title.as_deref() == Some(&window.title))
+    });
+    let client = peers.next().ok_or(Error::Identity)?;
+    if peers.next().is_some()
+        || client.address != window.address
+        || client.xwayland != Some(true)
+        || !client.mapped
+        || client.hidden
+        || client.pinned
+        || client.workspace.id != window.workspace.id
+        || client.monitor != window.monitor_id
+        || client.pid != window.pid
+        || client.class.as_deref() != Some(&window.app_id)
+        || client.title.as_deref() != Some(&window.title)
+        || client.at != [window.bounds.x, window.bounds.y]
+        || client.size != [window.bounds.width, window.bounds.height]
+    {
+        return Err(Error::Identity);
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 struct Workspace {
@@ -183,8 +226,12 @@ fn check_surfaces(
         obstructs,
         omarchy::probe,
     )?;
+    let clients = serde_json::from_str::<Vec<Client>>(clients).map_err(|_| Error::Covered)?;
+    if win.xwayland {
+        check_xwayland_client(&clients, win)?;
+    }
     let mut seen = false;
-    for client in serde_json::from_str::<Vec<Client>>(clients).map_err(|_| Error::Covered)? {
+    for client in clients {
         if client.hidden
             || !client.mapped
             || (client.workspace.id != win.workspace.id && !client.pinned)

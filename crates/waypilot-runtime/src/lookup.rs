@@ -16,13 +16,19 @@ pub struct LocalLookup {
 
 impl LocalLookup {
     pub fn new(context: &DesktopContext, label: &str) -> Option<Self> {
+        // AT-SPI geometry is not necessarily in compositor units on XWayland.
+        Self::for_pointer(context, label).filter(|target| !target.window.xwayland)
+    }
+
+    /// Region OCR and virtual pointer motion use the same compositor space.
+    pub(crate) fn for_pointer(context: &DesktopContext, label: &str) -> Option<Self> {
         let window = context.active_window.as_ref()?;
         let monitor = context
             .monitors
             .iter()
             .find(|m| Some(m.id) == window.monitor_id)?;
         if context.demo_mode
-            || window.xwayland
+            || (window.xwayland && window.app_id.eq_ignore_ascii_case("unknown"))
             || window.address.is_empty()
             || window.app_id.is_empty()
             || window.pid.is_none_or(|id| id <= 0)
@@ -55,6 +61,9 @@ impl LocalLookup {
     }
 
     pub fn search(&self, cancel: &Cancellation) -> Option<Annotation> {
+        if self.window.xwayland {
+            return None;
+        }
         let target_bounds = locate_control(&self.window, &self.monitor, &self.label, cancel)?;
         Some(Annotation {
             id: "accessible-control".into(),

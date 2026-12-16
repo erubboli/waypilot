@@ -220,7 +220,6 @@ impl UiState {
         let allowed = self.pointer_allowed();
         let suggestion = self.suggested_label();
         let available = self.can_switch();
-        let xwayland = self.selected_window().is_some_and(|w| w.xwayland);
         let Some(panel) = &mut self.pointer else {
             return;
         };
@@ -231,9 +230,6 @@ impl UiState {
             self.ollama_model.is_none().then_some(self.codex),
             suggestion,
         );
-        if panel.enabled && xwayland {
-            panel.note.set_text("XWayland · highlighting only. Relaunch the app in native Wayland mode for pointer actions.");
-        }
         if !panel.enabled || !matches!(self.share, Share::Region) || self.context_stale {
             panel.clear();
             return;
@@ -348,7 +344,7 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     let window = gtk4::Window::new();
     body.append(&drawer);
     window.set_child(Some(&body));
-    panel.block_zoom("XWayland · use native Wayland");
+    panel.block_zoom("Cannot verify the ribbon");
     window.present();
     let loop_ = gtk4::glib::MainLoop::new(None, false);
     let done = loop_.clone();
@@ -357,7 +353,7 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     assert!(panel.zoom.is_mapped() && panel.zoom.width() > 0);
     assert!(panel.card.is_visible() && panel.zoom.is_visible());
     assert!(!panel.zoom.is_sensitive() && !panel.actions.is_visible());
-    assert!(panel.description.text().contains("XWayland"));
+    assert!(panel.description.text().contains("ribbon"));
     assert!(panel.review.is_none());
     panel.clear();
     assert!(!panel.card.is_visible());

@@ -96,7 +96,6 @@ pub(super) fn observe_locked(
     prior: Option<Ribbon>,
 ) -> Option<Ribbon> {
     if !waypilot_grounding::is_wordcraft(&t.window.app_id)
-        || t.window.xwayland
         || t.window.app_id != s.window_app_id
         || t.window.title != s.window_title
         || !waypilot_core::snapshot::ribbon_tab(&t.label)
