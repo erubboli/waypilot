@@ -1,4 +1,6 @@
+mod dock;
 mod share;
+mod targets;
 use share::Share;
 use std::cell::RefCell;
 use std::fs;
@@ -62,6 +64,7 @@ impl Refresh {
 
 struct UiState {
     session: Runtime,
+    dock: dock::Controls,
     share: Share,
     share_btn: gtk4::Button,
     codex: bool,
@@ -89,6 +92,7 @@ struct UiState {
     guidance_summary: gtk4::Label,
     step_detail_label: gtk4::Label,
     step_nav_box: gtk4::Box,
+    targets: targets::TargetPanel,
     step_counter_label: gtk4::Label,
     screenshot_box: gtk4::Box,
     screenshot_picture: gtk4::Picture,
@@ -315,15 +319,7 @@ impl UiState {
             return;
         };
 
-        // Exclude Waypilot's own top-center floating command bar from OCR hits.
-        let mon_bounds = mon.logical_bounds();
-        let pill_w = 600.0;
-        let hud_exclusion = Some(LogicalRect::new(
-            (mon_bounds.width - pill_w) * 0.5,
-            28.0,
-            pill_w,
-            108.0,
-        ));
+        let hud_exclusion = self.dock.exclusion(mon.logical_bounds());
 
         self.session
             .inspect_live(query.into(), win, mon, hud_exclusion);
@@ -339,6 +335,7 @@ impl UiState {
 
     fn sync_widgets(&mut self) {
         self.render_share();
+        self.dock.sharing(self.share.running());
         // 1. Status dot & compact state chip
         for cls in ["wp-dot-idle", "wp-dot-guiding", "wp-dot-paused"] {
             self.status_dot.remove_css_class(cls);
@@ -524,7 +521,10 @@ impl UiState {
         }
 
         // 5. Update 100% click-through reticle overlay
-        let active_anns = session.current_annotations().to_vec();
+        let mut active_anns = session.current_annotations().to_vec();
+        if let Some(cue) = self.render_targets() {
+            active_anns.push(cue);
+        }
         self.overlay.set_annotations(active_anns);
     }
 }
@@ -583,9 +583,8 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         .build();
     pill_win.add_css_class("waypilot-pill");
 
-    if layer_shell::init_window(&pill_win, Layer::Top, "waypilot-pill") {
-        layer_shell::set_anchor(&pill_win, Edge::Top, true);
-        layer_shell::set_margin(&pill_win, Edge::Top, 36);
+    let anchored = layer_shell::init_window(&pill_win, Layer::Top, "waypilot-pill");
+    if anchored {
         layer_shell::set_keyboard_mode(&pill_win, KeyboardMode::OnDemand);
     }
 
@@ -645,6 +644,21 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     top_row.append(&scan_btn);
     top_row.append(&shot_btn);
     top_row.append(&help_btn);
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let dock = dock::Controls::new(
+        &pill_win,
+        anchored,
+        &top_row,
+        &wordmark,
+        vec![
+            target_btn.clone().upcast(),
+            scan_btn.clone().upcast(),
+            shot_btn.clone().upcast(),
+            help_btn.clone().upcast(),
+            quit_btn.clone().upcast(),
+            body.clone().upcast(),
+        ],
+    );
     top_row.append(&stop_btn);
     top_row.append(&quit_btn);
 
@@ -711,6 +725,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     drawer_revealer_box.append(&divider);
     drawer_revealer_box.append(&guidance_summary);
     drawer_revealer_box.append(&step_detail_label);
+    let targets = targets::TargetPanel::new(&drawer_revealer_box);
     drawer_revealer_box.append(&step_nav_box);
     let pause_btn = gtk4::Button::with_label("Pause");
     pause_btn.add_css_class("wp-ghost-btn");
@@ -748,7 +763,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     let key_div = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     key_div.add_css_class("wp-divider");
     let shortcuts_label = gtk4::Label::new(Some(
-        "Esc Stop & Clear  ·  Enter Locate  ·  Ctrl+D Scan UI  ·  Ctrl+P Pause/Resume  ·  Ctrl+Tab Switch Window  ·  Ctrl+O Load Shot  ·  Ctrl+Q Quit",
+        "Ctrl+M Tuck/Restore  ·  Ctrl+Shift+M Move  ·  Esc Stop & Clear\nEnter Locate  ·  Ctrl+D Scan UI  ·  Ctrl+P Pause/Resume\nCtrl+Tab Switch Window  ·  Ctrl+O Load Shot  ·  Ctrl+Q Quit",
     ));
     shortcuts_label.add_css_class("wp-drawer-detail");
     shortcuts_label.set_xalign(0.0);
@@ -757,24 +772,26 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     shortcuts_box.set_visible(false);
 
     shell.append(&top_row);
-    shell.append(&prompt_bar);
+    shell.append(&body);
+    body.append(&prompt_bar);
     let cloud_preview = gtk4::Picture::builder()
         .height_request(160)
         .can_shrink(true)
         .visible(false)
         .build();
-    shell.append(&cloud_preview);
+    body.append(&cloud_preview);
     let cloud_consent =
         gtk4::Button::with_label("Send this frame, labels and question to OpenAI once");
     cloud_consent.set_visible(false);
-    shell.append(&cloud_consent);
-    shell.append(&drawer_revealer_box);
-    shell.append(&screenshot_box);
-    shell.append(&shortcuts_box);
+    body.append(&cloud_consent);
+    body.append(&drawer_revealer_box);
+    body.append(&screenshot_box);
+    body.append(&shortcuts_box);
     pill_win.set_child(Some(&shell));
 
     let state = Rc::new(RefCell::new(UiState {
         session: Runtime::default(),
+        dock,
         share: Share::default(),
         share_btn: share_btn.clone(),
         ollama_model: options.ollama_model.clone(),
@@ -801,6 +818,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         guidance_summary,
         step_detail_label,
         step_nav_box,
+        targets,
         step_counter_label,
         screenshot_box,
         screenshot_picture,
@@ -808,6 +826,8 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         shortcuts_box,
     }));
 
+    dock::connect(&state, &pill_win);
+    UiState::connect_lookup(&state);
     state.borrow_mut().check_shield();
     state.borrow_mut().sync_widgets();
     let st = Rc::clone(&state);

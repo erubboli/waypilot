@@ -984,6 +984,7 @@ fn build_plan(query: &str, snapshot: &GroundingSnapshot) -> GuidancePlan {
                 let step_num = u32::try_from(idx + 1).unwrap_or(1);
                 let label_txt = el.text.as_untrusted();
                 GuidanceStep {
+                    snapshot_target: None,
                     index: step_num,
                     instruction: format!("Detected UI target: \"{label_txt}\""),
                     rationale: describe_element(el),
@@ -1058,6 +1059,7 @@ fn build_plan(query: &str, snapshot: &GroundingSnapshot) -> GuidancePlan {
             let step_num = u32::try_from(idx + 1).unwrap_or(1);
             let label_txt = el.text.as_untrusted();
             GuidanceStep {
+                snapshot_target: None,
                 index: step_num,
                 instruction: format!(
                     "{} \"{label_txt}\" in `{}`",

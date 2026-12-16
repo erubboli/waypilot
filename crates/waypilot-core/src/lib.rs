@@ -3,6 +3,7 @@ pub mod context;
 pub mod demo;
 pub mod policy;
 pub mod session;
+pub mod snapshot;
 pub mod theme;
 pub mod worker;
 

@@ -67,6 +67,24 @@ fn control(label: &str, x: f64) -> GroundedElement {
 }
 
 #[test]
+fn local_search_requires_one_enabled_exact_match_and_complete_scan() {
+    let mut controls = vec![control("Export", 20.)];
+    assert_eq!(
+        unique_control(Status::Ready, &controls, "Export"),
+        Some(controls[0].overlay_bounds)
+    );
+    for label in ["", "port", "Export as PDF"] {
+        assert_eq!(unique_control(Status::Ready, &controls, label), None);
+    }
+    assert_eq!(unique_control(Status::Truncated, &controls, "Export"), None);
+    controls.push(control("Export", 60.));
+    assert_eq!(unique_control(Status::Ready, &controls, "Export"), None);
+    controls.pop();
+    controls[0].semantic.as_mut().unwrap().enabled = false;
+    assert_eq!(unique_control(Status::Ready, &controls, "Export"), None);
+}
+
+#[test]
 fn semantic_bounds_win_without_erasing_other_ocr_or_repeated_controls() {
     let mut word = control("export", 10.);
     word.semantic = None;

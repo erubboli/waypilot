@@ -31,6 +31,9 @@ pub struct GuidanceStep {
     pub instruction: String,
     pub rationale: String,
     pub annotations: Vec<Annotation>,
+    /// Private, snapshot-relative guidance. Never publish as desktop annotations.
+    #[serde(skip)]
+    pub snapshot_target: Option<crate::snapshot::SnapshotTarget>,
 }
 
 /// Structured guidance response produced by an inference provider or offline demo.

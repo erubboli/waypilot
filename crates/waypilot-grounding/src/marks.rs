@@ -2,6 +2,7 @@
 use super::{Cancellation, GroundedElement, GroundingError, LogicalRect, UntrustedObservation};
 use image::{ImageEncoder, Rgb, RgbImage, codecs::png::PngEncoder, imageops};
 use serde::Serialize;
+use waypilot_core::snapshot::{SnapshotTarget, Thumbnail};
 use waypilot_perception::Frame;
 
 const MAX_EDGE: u32 = 1568;
@@ -20,6 +21,7 @@ pub struct Mark {
 // Deliberately not Debug or Serialize: only the provider builds the wire request.
 pub struct MarkedFrame {
     png: Vec<u8>,
+    thumbnail: Thumbnail,
     elements: Vec<Mark>,
     size: (u32, u32),
 }
@@ -37,6 +39,14 @@ impl MarkedFrame {
     }
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    pub fn highlight(&self, rect: LogicalRect, id: Option<usize>) -> SnapshotTarget {
+        let label = id
+            .and_then(|id| self.elements.iter().find(|m| m.id == id))
+            .map(|m| m.label.as_untrusted().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.thumbnail.target(self.size, rect, label)
     }
 
     /// An invented ID cannot be rescued with a model-supplied box.
@@ -87,6 +97,15 @@ fn render(
         scaled(h as f64).max(1),
         imageops::FilterType::Triangle,
     );
+    // Downsample before adding mark numbers so the HUD shows only the chosen control.
+    let ratio = (512. / w as f64).min(240. / h as f64).min(1.);
+    let small = |n| ((n as f64 * ratio).round() as u32).max(1);
+    let size = (small(w), small(h));
+    let thumbnail = Thumbnail::new(
+        imageops::thumbnail(&canvas, size.0, size.1).into_raw(),
+        size,
+    )
+    .ok_or(GroundingError::Image)?;
     let mut elements = Vec::new();
     let mut occupied = Vec::new();
     for el in candidates {
@@ -159,6 +178,7 @@ fn render(
         .map_err(|_| GroundingError::Image)?;
     cancel.check()?;
     Ok(MarkedFrame {
+        thumbnail,
         png,
         elements,
         size: (w, h),
@@ -246,5 +266,12 @@ mod tests {
         }
         let b = m.resolve(None, Some([250, 250, 750, 750]), 0.7).unwrap();
         assert_eq!(b, LogicalRect::new(800., 400., 1600., 800.));
+        let estimate = m.highlight(b, None);
+        assert!(estimate.label.is_none());
+        assert_eq!(estimate.size(), (480, 240));
+        let rgb = estimate.highlighted_rgb();
+        let colors = rgb.as_chunks::<3>().0;
+        assert!(colors.contains(&[255, 180, 35]));
+        assert!(!colors.contains(&[255, 221, 0]));
     }
 }

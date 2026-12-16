@@ -1,0 +1,85 @@
+use super::*;
+
+#[test]
+#[ignore = "requires an isolated GTK display"]
+fn compact_strip_releases_space_without_losing_the_prompt_or_sharing_indicator() {
+    gtk4::init().unwrap();
+    let window = gtk4::ApplicationWindow::builder()
+        .resizable(false)
+        .default_width(580)
+        .build();
+    let shell = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let brand = gtk4::Label::new(Some("WAYPILOT"));
+    top.append(&brand);
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    body.set_size_request(620, 290);
+    let entry = gtk4::Entry::new();
+    entry.set_text("How can I save a copy?");
+    body.append(&entry);
+    let mut dock = Controls::new(&window, false, &top, &brand, vec![body.clone().upcast()]);
+    let stop = gtk4::Button::with_label("ESC");
+    top.append(&stop);
+    shell.append(&top);
+    shell.append(&body);
+    window.set_child(Some(&shell));
+    let settle = || {
+        let main = glib::MainLoop::new(None, false);
+        let done = main.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || done.quit());
+        main.run();
+        (window.width(), window.height())
+    };
+    window.present();
+    let full = settle();
+    dock.change(false, true);
+    let small = settle();
+    assert!(
+        small.0 > 0 && small.1 > 0 && small.0 < full.0 && small.1 < full.1,
+        "{small:?} vs {full:?}"
+    );
+    assert!(stop.is_mapped() && !entry.is_mapped());
+    assert_eq!(brand.text(), "SHARING");
+    dock.change(false, true);
+    assert_eq!(settle(), full);
+    assert!(entry.is_mapped());
+    assert_eq!(entry.text(), "How can I save a copy?");
+    window.close();
+}
+
+#[test]
+fn tuck_clears_the_top_controls_and_restores_the_original_position() {
+    let mut dock = Dock::default();
+    for _ in 0..4 {
+        let previous = dock;
+        dock.toggle();
+        assert!(dock.tucked());
+        assert!(dock.position().right);
+        assert_ne!(previous.position().bottom, dock.position().bottom);
+        dock.move_hud();
+        dock.toggle();
+        assert_eq!(dock, previous);
+        dock.move_hud();
+    }
+    assert_eq!(dock, Dock::default());
+}
+
+#[test]
+fn exclusion_tracks_the_visible_size_and_the_anchor() {
+    let mut dock = Dock::default();
+    let screen = LogicalRect::new(-1920., 0., 1920., 1080.);
+    assert_eq!(
+        dock.position().bounds(screen, 740., 400.),
+        LogicalRect::new(590., 36., 740., 400.)
+    );
+    dock.toggle();
+    assert_eq!(
+        dock.position().bounds(screen, 290., 48.),
+        LogicalRect::new(1614., 1016., 290., 48.)
+    );
+    dock.move_hud();
+    assert_eq!(
+        dock.position().bounds(screen, 290., 48.),
+        LogicalRect::new(1614., 36., 290., 48.)
+    );
+}
