@@ -109,6 +109,13 @@ fn fractional_output_uses_logical_coordinates_and_fails_closed() {
             h: 1152
         })
     );
+    let native = point(&win, &mon, rect);
+    win.xwayland = true;
+    assert_eq!(
+        point(&win, &mon, rect),
+        native,
+        "XWayland also uses compositor logical units"
+    );
     assert!(point(&win, &mon, LogicalRect::new(0., 0., 20., 20.)).is_none());
     assert!(point(&win, &mon, LogicalRect::new(f64::NAN, 150., 20., 20.)).is_none());
     mon.transform = 1;
@@ -116,6 +123,47 @@ fn fractional_output_uses_logical_coordinates_and_fails_closed() {
     mon.transform = 0;
     win.app_id = "org.keepassxc.KeePassXC".into();
     assert!(point(&win, &mon, rect).is_none());
+}
+#[test]
+fn xwayland_needs_one_matching_visible_client_on_each_check() {
+    let desktop = waypilot_core::demo::synthetic_desktop_context();
+    let mut win = desktop.active_window.unwrap();
+    win.xwayland = true;
+    win.bounds = LogicalRect::new(100., 100., 400., 300.);
+    let mon = desktop.focused_monitor.unwrap();
+    let at = Cursor { x: 200., y: 220. };
+    let layers = serde_json::json!({&mon.name:{"levels":{"2":[],"3":[]}}}).to_string();
+    let client = serde_json::json!({"at":[100,100],"size":[400,300],"workspace":{"id":win.workspace.id,"name":win.workspace.name},"mapped":true,"hidden":false,"pinned":false,"address":win.address,"xwayland":true,"class":win.app_id,"pid":win.pid,"title":win.title,"monitor":mon.id,"floating":win.floating,"fullscreen":win.fullscreen});
+    let valid = |list: serde_json::Value| {
+        check_surfaces(
+            &layers,
+            &list.to_string(),
+            &mon,
+            &win,
+            &at,
+            &[],
+            &serde_json::Value::Null,
+        )
+        .is_ok()
+    };
+    assert!(valid(serde_json::json!([client])));
+    for (key, value) in [
+        ("xwayland", serde_json::json!(false)),
+        ("monitor", serde_json::json!(999)),
+        ("title", serde_json::json!("new")),
+        ("class", serde_json::json!("other")),
+        ("pid", serde_json::json!(null)),
+        ("size", serde_json::json!([500, 300])),
+        ("pinned", serde_json::json!(true)),
+    ] {
+        let mut drift = client.clone();
+        drift[key] = value;
+        assert!(!valid(serde_json::json!([drift])), "{key}");
+    }
+    let mut other = client.clone();
+    other["address"] = "0xbeef".into();
+    other["at"] = serde_json::json!([800, 100]);
+    assert!(!valid(serde_json::json!([client, other])));
 }
 #[test]
 fn rejects_another_window_layer_or_missing_surface_data() {

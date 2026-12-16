@@ -169,7 +169,9 @@ Both reviews expire after 18 seconds. The app, options or initial position must 
 
 ## Local pointer and Wordcraft tasks (experimental)
 
-Use this **separate local region mode** for a native Wayland app that lacks accessible controls. It uses `grim` and English Tesseract, not the portal or a model. Region capture can include overlapping content. Use a trusted, non-sensitive test window with no overlays and one unrotated monitor.
+Launch your application normally. Choose **Local pointer** in Waypilot for a Wayland or XWayland window that lacks accessible controls. This separate mode uses `grim` and English Tesseract, not the portal or a model. Region capture can include overlapping content. Use a trusted, non-sensitive window with no overlays and one unrotated monitor.
+
+Waypilot uses Hyprland’s logical coordinates and Wayland input for both window types. For XWayland the visible client list must also confirm the same unpinned window, process, class, title, workspace, output and bounds. These checks cannot authenticate an X11 application or detect every popup. AT-SPI actions remain native-only; Waypilot never silently substitutes a click.
 
 ```bash
 target/debug/waypilot doctor --json
@@ -190,10 +192,12 @@ On Omarchy, the bar and notification deck can occupy large transparent surfaces.
 
 ### Wordcraft: open View and zoom to 150%
 
-1. Use a non-sensitive document in English Wordcraft. **Wordcraft’s Automatic display setting can select XWayland**, where highlighting works but pointer actions are disabled. Save your work, quit Wordcraft completely, then run `WORDCRAFT_WAYLAND=1 wordcraft` for this launch. To make it persistent, choose native Wayland in **File → Options → Advanced → Linux display server** and restart Wordcraft.
+1. Open a non-sensitive document in English Wordcraft using your normal launcher. Leave its display setting unchanged.
    Maximize the window: a narrow View ribbon can collapse Zoom In and Zoom Out into a dropdown. Keep the bottom-right percentage visible and start at 100%, 110%, 120%, 130% or 140%. If approval is disabled, the card explains why. After correcting the issue, locate View again.
 2. In **Local pointer**, locate `View`. A unique, high-confidence tab with other recognized tabs on the same row can be clicked once. Other supported tabs include Home, Insert, Draw, Design, Layout, References, Mailings and Review.
 3. **Click once** and **Approve View → 150% zoom** are different choices. The latter authorizes just this display change in the reviewed window: open View if needed, then at most five Zoom In clicks. The whole task is limited to six clicks and 25 seconds. Each increase must show exactly ten more percentage points in the status bar. If the readout cannot be verified, the task stops rather than retrying.
+
+**Known limitation:** In isolated XWayland tests, tab switching worked, but Zoom In sometimes left the readout unchanged. Waypilot stops in that case. Check the document and adjust zoom manually rather than assuming the task finished.
 
 Leave the mouse still and release modifiers before approval. Move the mouse to interrupt, press Esc in the HUD or run `waypilot stop`. Global keyboard interruption is not available. A partially completed task can leave a tab open or a different zoom level; use Wordcraft’s zoom controls to change it back.
 

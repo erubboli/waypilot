@@ -75,8 +75,57 @@ fn line(
         (true, _) => (4, 4, 165),
         (false, _) => (2, 2, 0),
     };
-    let mut image = imageops::resize(&crop, w * sx, h * sy, imageops::FilterType::Triangle);
-    if status {
+    let mut words = read_line(&crop, sx, sy, threshold, cancel)?;
+    // Compositor filtering can wash out small text in scaled client buffers.
+    // Inspect the same crop before thresholding, never infer a missing digit.
+    if status
+        && h >= 28
+        && !matches!(words.as_slice(), [word] if word.conf>=85. && word.text.ends_with('%'))
+    {
+        let alternate = read_line(&crop, sx, sy, 0, cancel)?;
+        if let [pct] = alternate.as_slice()
+            && pct.conf >= 85.
+            && pct.text.ends_with('%')
+            && words
+                .iter()
+                .all(|w| !w.text.ends_with('%') || w.text == pct.text)
+        {
+            words = alternate;
+        }
+    }
+    if !status
+        && let [a, b] = words.as_slice()
+        && a.text == "Zoom"
+        && matches!(b.text.as_str(), "In" | "Out")
+        && a.conf.min(b.conf) < 85.
+    {
+        let larger = read_line(&crop, 3, 3, 0, cancel)?;
+        if larger
+            .iter()
+            .map(|w| &w.text)
+            .eq(words.iter().map(|w| &w.text))
+            && larger.iter().all(|w| w.conf >= 85.)
+        {
+            words = larger;
+        }
+    }
+    cache_tile(cancel, key, &words)?;
+    Ok(words)
+}
+fn read_line(
+    crop: &GrayImage,
+    sx: u32,
+    sy: u32,
+    threshold: u8,
+    cancel: &Cancellation,
+) -> Result<Vec<RawTsvWord>, GroundingError> {
+    let mut image = imageops::resize(
+        crop,
+        crop.width() * sx,
+        crop.height() * sy,
+        imageops::FilterType::Triangle,
+    );
+    if threshold != 0 {
         for p in image.as_mut() {
             *p = if *p >= threshold { 255 } else { 0 };
         }
@@ -98,7 +147,6 @@ fn line(
         word.width /= f64::from(sx);
         word.height /= f64::from(sy);
     }
-    cache_tile(cancel, key, &words)?;
     Ok(words)
 }
 
@@ -115,16 +163,18 @@ pub(super) fn refine(
         return Ok(());
     }
     let px = |n: f64| (n * scale).round() as u32;
+    let crop = |x: u32, y: u32, width: u32, height: u32| {
+        GrayImage::from_fn(width, height, |dx, dy| {
+            image::Luma([gray[((y + dy) * w + x + dx) as usize]])
+        })
+    };
     let mut add = Vec::new();
     let mut scan =
         |x: u32, y: u32, width: u32, height: u32, status: bool| -> Result<(), GroundingError> {
             if x + width > w || y + height > h {
                 return Ok(());
             }
-            let crop = GrayImage::from_fn(width, height, |dx, dy| {
-                image::Luma([gray[((y + dy) * w + x + dx) as usize]])
-            });
-            let mut read = line(crop, status, cancel)?;
+            let mut read = line(crop(x, y, width, height), status, cancel)?;
             let recognized = match read.as_slice() {
                 [pct] if status => pct.text.ends_with('%'),
                 [zoom, direction] if !status => {
@@ -159,6 +209,39 @@ pub(super) fn refine(
         scan(x, y, px(67.), px(19.), false)?;
         if anchors.len() == 5 {
             break;
+        }
+    }
+    // A blurred tab may be legible in isolation but below threshold in a
+    // row. Only accept the same word at the same location; never autocorrect.
+    for word in words
+        .iter()
+        .filter(|word| {
+            word.top < 110. * scale
+                && word.conf < 85.
+                && waypilot_core::snapshot::ribbon_tab(&word.text)
+        })
+        .take(3)
+    {
+        let x = (word.left.round() as u32).saturating_sub(px(6.));
+        let y = (word.top.round() as u32).saturating_sub(px(5.));
+        let width = word.width.ceil() as u32 + 2 * px(6.);
+        let height = word.height.ceil() as u32 + 2 * px(5.);
+        if x + width > w || y + height > h || width > px(160.) || height > px(40.) {
+            continue;
+        }
+        let read = line(crop(x, y, width, height), false, cancel)?;
+        if let [fresh] = read.as_slice()
+            && fresh.conf >= 85.
+            && fresh.text.eq_ignore_ascii_case(&word.text)
+            && (fresh.left + f64::from(x) - word.left).abs() <= 2. * scale
+            && (fresh.top + f64::from(y) - word.top).abs() <= 2. * scale
+            && (fresh.width - word.width).abs() <= 3. * scale
+            && (fresh.height - word.height).abs() <= 3. * scale
+        {
+            let mut hit = fresh.clone();
+            hit.left += f64::from(x);
+            hit.top += f64::from(y);
+            add.push(hit);
         }
     }
     words.extend(add);

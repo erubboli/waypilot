@@ -41,8 +41,14 @@ fn fixture() -> (LocalLookup, GroundingSnapshot) {
 }
 #[test]
 fn stale_approval_cannot_start_a_zoom_task() {
+    for xwayland in [false, true] {
+        check_approval(xwayland);
+    }
+}
+fn check_approval(xwayland: bool) {
     use crate::{LiveTarget, Runtime};
-    let (t, s) = fixture();
+    let (mut t, s) = fixture();
+    t.window.xwayland = xwayland;
     let mut ctx = synthetic_desktop_context();
     ctx.demo_mode = false;
     ctx.active_window = Some(t.window.clone());
@@ -82,23 +88,13 @@ fn stale_approval_cannot_start_a_zoom_task() {
     assert!(review.can_click());
     assert_eq!(review.zoom_start(), Some(100));
     assert_eq!(runtime.zoom_blocker(&ctx, "View"), None);
-    let mut x11 = ctx.clone();
-    x11.active_window.as_mut().unwrap().xwayland = true;
-    x11.workspace_windows[0].xwayland = true;
-    runtime
-        .live_target
-        .as_mut()
-        .unwrap()
-        .pointer_scope
-        .as_mut()
-        .unwrap()
-        .0
-        .xwayland = true;
-    assert!(runtime.pointer_review(&x11, "View").is_none());
-    let reason = runtime.zoom_blocker(&x11, "View").unwrap();
-    assert!(reason.contains("XWayland") && reason.contains("WORDCRAFT_WAYLAND=1 wordcraft"));
+    let mut switched = ctx.clone();
+    switched.active_window.as_mut().unwrap().xwayland = !xwayland;
+    switched.workspace_windows[0].xwayland = !xwayland;
+    assert!(runtime.pointer_review(&switched, "View").is_none());
+    assert_eq!(LocalLookup::new(&ctx, "View").is_some(), !xwayland);
     runtime.emergency_stop();
-    assert_eq!(runtime.zoom_blocker(&x11, "View"), None);
+    assert_eq!(runtime.zoom_blocker(&ctx, "View"), None);
     assert!(
         runtime
             .approve_wordcraft_zoom(review, &ctx, "View")

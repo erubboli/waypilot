@@ -103,6 +103,9 @@ pub(super) fn perform(
         }
     }
     pointer.frame();
+    // Let the compositor process the entire gesture before removing the
+    // virtual device. This is not confirmation of the application's response.
+    connection.roundtrip().map_err(|_| Error::Unconfirmed)?;
     pointer.destroy();
     manager.destroy();
     connection.roundtrip().map_err(|_| Error::Unconfirmed)?;

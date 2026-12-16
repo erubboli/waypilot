@@ -233,7 +233,7 @@ impl Runtime {
         {
             return None;
         }
-        let target = LocalLookup::new(context, label)?;
+        let target = LocalLookup::for_pointer(context, label)?;
         let (window, monitor) = live.pointer_scope.as_ref()?;
         if &target.window != window || &target.monitor != monitor {
             return None;
@@ -263,11 +263,6 @@ impl Runtime {
             || plan.provider_label != "local/tesseract-tiled-ocr"
         {
             return None;
-        }
-        if window.xwayland {
-            return Some(
-                "Wordcraft is using XWayland. Save your work, fully quit Wordcraft, then run WORDCRAFT_WAYLAND=1 wordcraft. Maximize it and locate View again.",
-            );
         }
         if context.monitors.len() != 1 {
             return Some("Local pointer requires one active monitor.");
@@ -371,7 +366,14 @@ mod tests {
     }
     #[test]
     fn only_an_unambiguous_current_live_label_is_eligible() {
+        for xwayland in [false, true] {
+            check_live_label(xwayland);
+        }
+    }
+    fn check_live_label(xwayland: bool) {
         let mut context = synthetic_desktop_context();
+        context.active_window.as_mut().unwrap().xwayland = xwayland;
+        context.workspace_windows[0].xwayland = xwayland;
         context.demo_mode = false;
         let win = context.active_window.as_ref().unwrap();
         let mut rt = Runtime::default();
@@ -404,6 +406,11 @@ mod tests {
         changed.monitors[0].scale = 1.25;
         assert!(rt.pointer_review(&changed, "Preview").is_none());
         assert!(ticket.can_click());
+        let mut duplicate = context.clone();
+        let mut other = win.clone();
+        other.address = "0x42".into();
+        duplicate.workspace_windows.push(other);
+        assert!(rt.pointer_review(&duplicate, "Preview").is_none());
         assert!(rt.pointer_review(&context, "Settings").is_none());
         assert!(!same_label_bounds(
             rect,
