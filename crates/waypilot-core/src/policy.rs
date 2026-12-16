@@ -114,15 +114,23 @@ pub enum ProviderLocality {
 #[derive(Debug, Clone, Default)]
 pub struct CloudConsentGate {
     approved_provider_id: Option<String>,
+    expires: Option<std::time::Instant>,
 }
 
 impl CloudConsentGate {
     pub fn grant_for_session(&mut self, provider_id: impl Into<String>) {
         self.approved_provider_id = Some(provider_id.into());
+        self.expires = None;
+    }
+
+    pub fn grant_until(&mut self, provider_id: impl Into<String>, expiry: std::time::Instant) {
+        self.approved_provider_id = Some(provider_id.into());
+        self.expires = Some(expiry);
     }
 
     pub fn revoke(&mut self) {
         self.approved_provider_id = None;
+        self.expires = None;
     }
 
     pub fn can_transmit_frame(&self, provider_id: &str, locality: ProviderLocality) -> bool {
@@ -130,6 +138,9 @@ impl CloudConsentGate {
             ProviderLocality::OfflineDemo | ProviderLocality::LocalDevice => true,
             ProviderLocality::CloudExternal => {
                 self.approved_provider_id.as_deref() == Some(provider_id)
+                    && self
+                        .expires
+                        .is_none_or(|end| std::time::Instant::now() < end)
             }
         }
     }

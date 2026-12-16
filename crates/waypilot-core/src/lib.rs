@@ -104,6 +104,14 @@ mod tests {
         assert!(gate.can_transmit_frame("ollama", ProviderLocality::LocalDevice));
         assert!(!gate.can_transmit_frame("chatgpt", ProviderLocality::CloudExternal));
 
+        gate.grant_until("chatgpt", std::time::Instant::now());
+        assert!(!gate.can_transmit_frame("chatgpt", ProviderLocality::CloudExternal));
+        gate.grant_until(
+            "chatgpt",
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        assert!(gate.can_transmit_frame("chatgpt", ProviderLocality::CloudExternal));
+        assert!(!gate.can_transmit_frame("other", ProviderLocality::CloudExternal));
         gate.grant_for_session("chatgpt");
         assert!(gate.can_transmit_frame("chatgpt", ProviderLocality::CloudExternal));
         assert!(!gate.can_transmit_frame("openrouter", ProviderLocality::CloudExternal));

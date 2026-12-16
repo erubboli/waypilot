@@ -65,6 +65,7 @@ impl Runtime {
     /// visual evidence immediately. The stream refuses reads until fresh video
     /// arrives, and actual revocation still erases the entire walkthrough.
     pub fn recheck_shared(&mut self) {
+        self.automation = None;
         self.stop_watching();
         // A pop-up can close while the next preview is being prepared. Revoke
         // the pending frame and approval, but leave a text-only step to retry.

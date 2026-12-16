@@ -2412,6 +2412,7 @@ dependencies = [
 name = "waypilot-ui"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "futures-channel",
  "futures-util",
  "gtk4",

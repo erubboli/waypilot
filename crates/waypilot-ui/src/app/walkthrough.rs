@@ -88,8 +88,15 @@ impl UiState {
             self.session.watching(),
             self.session.awaiting_approval(),
         );
+        self.render_automation(
+            active && self.session.state().phase == SessionPhase::Guiding,
+            same_goal && !self.context_stale,
+        );
         let history = self.session.recent();
-        let show = active && self.session.awaiting_approval() && !history.is_empty();
+        let show = active
+            && self.session.mode() != waypilot_runtime::Mode::Continuous
+            && self.session.awaiting_approval()
+            && !history.is_empty();
         ui.history.set_visible(show);
         if show {
             let lines = history
@@ -127,6 +134,7 @@ impl UiState {
             if changed {
                 self.follow(Feedback::Changed);
             } else {
+                self.session.end_mode();
                 self.status_notice =
                     Some("No change detected. If the menu or dialog is missing from the shared window, share it separately.".into());
                 self.sync_widgets();
@@ -134,7 +142,7 @@ impl UiState {
         }
     }
 
-    fn follow(&mut self, feedback: Feedback) {
+    pub(super) fn follow(&mut self, feedback: Feedback) {
         if self.context_stale
             || self.session.state().phase != SessionPhase::Guiding
             || self.session.goal() != Some(self.entry.text().as_str())
@@ -146,8 +154,8 @@ impl UiState {
     }
 
     fn toggle_watch(&mut self) {
-        if self.session.watching() {
-            self.session.stop_watching();
+        if self.session.watching() || self.session.mode() != waypilot_runtime::Mode::Manual {
+            self.session.end_mode();
         } else if !self.context_stale {
             self.check_shield();
             if let Share::Active(_, stream) = &self.share {

@@ -62,6 +62,46 @@ impl Dock {
             })
         };
     }
+    fn avoid(&mut self, screen: LogicalRect, size: (f64, f64), target: LogicalRect) -> bool {
+        let current = self.position();
+        let overlaps = |p: Position| {
+            let hud = p.bounds(screen, size.0, size.1);
+            let padding = 16.;
+            hud.x < target.x + target.width + padding
+                && hud.x + hud.width + padding > target.x
+                && hud.y < target.y + target.height + padding
+                && hud.y + hud.height + padding > target.y
+        };
+        if !overlaps(current) {
+            return false;
+        }
+        let opposite = Position {
+            bottom: !current.bottom,
+            ..current
+        };
+        for next in [
+            opposite,
+            Position {
+                right: !current.right,
+                ..opposite
+            },
+            Position {
+                right: !current.right,
+                ..current
+            },
+        ] {
+            if (self.tucked() && !next.right) || overlaps(next) {
+                continue;
+            }
+            if self.tucked() {
+                self.strip = Some(next);
+            } else {
+                self.expanded = next;
+            }
+            return true;
+        }
+        false
+    }
     fn move_hud(&mut self) {
         if let Some(strip) = &mut self.strip {
             strip.bottom = !strip.bottom;
@@ -143,6 +183,12 @@ impl Controls {
         }
     }
 
+    pub(super) fn show_auto_stop(&self) {
+        self.watch.set_visible(self.dock.tucked());
+        self.watch.set_sensitive(true);
+        self.watch.set_label("Stop auto");
+    }
+
     pub(super) fn exclusion(&self, screen: LogicalRect) -> Option<LogicalRect> {
         let window = self.window.upgrade()?;
         let (w, h) = (window.width(), window.height());
@@ -150,7 +196,33 @@ impl Controls {
             .then(|| self.dock.position().bounds(screen, w.into(), h.into()))
     }
 
-    fn change(&mut self, move_only: bool, sharing: bool) {
+    /// Only an independently verified, monitor-local accessibility rectangle
+    /// can reach this path. Portal pixels cannot determine desktop placement.
+    pub(super) fn avoid_control(&mut self, monitor: &super::MonitorInfo, rect: LogicalRect) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        if !self.anchored || window.width() <= 0 || window.height() <= 0 {
+            return;
+        }
+        let Some(output) = window
+            .surface()
+            .and_then(|surface| surface.display().monitor_at_surface(&surface))
+        else {
+            return;
+        };
+        if output.connector().as_deref() != Some(monitor.name.as_str()) {
+            return;
+        }
+        if self.dock.avoid(
+            monitor.logical_bounds(),
+            (window.width().into(), window.height().into()),
+            rect,
+        ) {
+            self.dock.position().apply(&window);
+        }
+    }
+    pub(super) fn change(&mut self, move_only: bool, sharing: bool) {
         let Some(window) = self.window.upgrade() else {
             return;
         };

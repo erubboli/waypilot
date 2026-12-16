@@ -1,5 +1,7 @@
+mod automation;
 mod dock;
 mod share;
+mod shortcuts;
 mod targets;
 mod walkthrough;
 use share::Share;
@@ -97,6 +99,7 @@ struct UiState {
     prev_btn: gtk4::Button,
     next_btn: gtk4::Button,
     walkthrough: walkthrough::Panel,
+    auto: automation::Controls,
     targets: targets::TargetPanel,
     step_counter_label: gtk4::Label,
     screenshot_box: gtk4::Box,
@@ -365,13 +368,23 @@ impl UiState {
             SessionPhase::Guiding => {
                 self.status_dot.add_css_class("wp-dot-guiding");
                 self.phase_chip.add_css_class("wp-state-chip-guiding");
-                self.phase_chip.set_text(if self.session.watching() {
-                    "WATCHING"
-                } else if self.session.goal().is_some() && self.status_notice.is_some() {
-                    "CHECK HUD"
-                } else {
-                    "GUIDING"
-                });
+                self.phase_chip.set_text(
+                    if self.session.mode() == waypilot_runtime::Mode::Continuous {
+                        if self.codex {
+                            "AUTO · CLOUD"
+                        } else {
+                            "AUTO · LOCAL"
+                        }
+                    } else if self.session.mode() == waypilot_runtime::Mode::Assisted {
+                        "ASSISTED"
+                    } else if self.session.watching() {
+                        "WATCHING"
+                    } else if self.session.goal().is_some() && self.status_notice.is_some() {
+                        "CHECK HUD"
+                    } else {
+                        "GUIDING"
+                    },
+                );
             }
             SessionPhase::ShieldPaused { .. } => {
                 self.status_dot.add_css_class("wp-dot-paused");
@@ -387,7 +400,19 @@ impl UiState {
                 self.status_dot.add_css_class("wp-dot-idle");
                 self.phase_chip
                     .set_text(if self.session.pending_model().is_some() {
-                        if self.session.awaiting_approval() {
+                        if self.session.mode() == waypilot_runtime::Mode::Continuous {
+                            if self.codex {
+                                if self.session.preview_caption().is_some()
+                                    && !self.session.awaiting_approval()
+                                {
+                                    "CLOUD · SENDING"
+                                } else {
+                                    "AUTO · CHECKING"
+                                }
+                            } else {
+                                "AUTO · LOCAL"
+                            }
+                        } else if self.session.awaiting_approval() {
                             "REVIEW"
                         } else if self.session.retaking() {
                             "RETAKING"
@@ -484,7 +509,14 @@ impl UiState {
             }
             SessionPhase::Thinking => {
                 show_drawer = true;
-                if self.session.awaiting_approval() {
+                if self.session.mode() == waypilot_runtime::Mode::Continuous {
+                    self.guidance_summary.set_text(if self.codex {
+                        "Automatic request · OpenAI via Codex"
+                    } else {
+                        "Automatic request · local Ollama"
+                    });
+                    self.step_detail_label.set_text("Checking the changed window. Stop auto cancels this request and returns to Manual.");
+                } else if self.session.awaiting_approval() {
                     self.guidance_summary
                         .set_text("CLOUD · OpenAI · Codex default model");
                     self.step_detail_label.set_text(
@@ -817,6 +849,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         .build();
     body.append(&cloud_preview);
     let walkthrough = walkthrough::Panel::new(&drawer_revealer_box, &body);
+    let auto = automation::Controls::new(&drawer_revealer_box, options.codex);
     let cloud_consent =
         gtk4::Button::with_label("Send this frame, labels and question to OpenAI once");
     cloud_consent.set_visible(false);
@@ -868,6 +901,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         prev_btn: prev_btn.clone(),
         next_btn: next_btn.clone(),
         walkthrough,
+        auto,
         targets,
         step_counter_label,
         screenshot_box,
@@ -877,8 +911,12 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     }));
 
     dock::connect(&state, &pill_win);
+    if !options.force_demo {
+        shortcuts::install(&state);
+    }
     UiState::connect_lookup(&state);
     UiState::connect_walkthrough(&state);
+    UiState::connect_automation(&state);
     state.borrow_mut().check_shield();
     state.borrow_mut().sync_widgets();
     let st = Rc::clone(&state);
@@ -1068,6 +1106,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
         let st = Rc::clone(&state);
         glib::timeout_add_local(Duration::from_millis(25), move || {
             let mut s = st.borrow_mut();
+            s.poll_automation();
             s.poll_change();
             if let Some(png) = s.session.take_preview() {
                 match gtk4::gdk::Texture::from_bytes(&glib::Bytes::from_owned(png)) {
@@ -1113,7 +1152,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
             while let Ok(cmd) = rx.try_recv() {
                 let mut s = st.borrow_mut();
                 match cmd {
-                    ControlCommand::Stop => s.trigger_emergency_stop(),
+                    ControlCommand::Stop | ControlCommand::ToggleHud | ControlCommand::Continue => {
+                        s.shortcut(cmd)
+                    }
                     ControlCommand::ToggleDemo => {
                         if s.session.state().active_plan.is_some() {
                             s.session.clear_annotations();

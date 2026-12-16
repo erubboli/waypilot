@@ -37,6 +37,9 @@ impl From<waypilot_core::worker::WorkerError> for RuntimeError {
     }
 }
 
+mod automation;
+use automation::Automation;
+pub use automation::Mode;
 mod lookup;
 mod walkthrough;
 mod watch;
@@ -70,14 +73,14 @@ impl PreviewInfo {
 struct Preview {
     info: PreviewInfo,
     png: Vec<u8>,
-    approve: mpsc::Sender<()>,
+    approve: mpsc::Sender<Option<std::time::Instant>>,
 }
 
 fn await_consent(
     tx: mpsc::Sender<Preview>,
     png: &[u8],
     info: PreviewInfo,
-) -> Result<(), RuntimeError> {
+) -> Result<Option<std::time::Instant>, RuntimeError> {
     let (approve, rx) = mpsc::channel();
     let cancelled = waypilot_providers::ProviderError::Cancelled;
     tx.send(Preview {
@@ -87,8 +90,7 @@ fn await_consent(
     })
     .map_err(|_| cancelled)?;
     rx.recv_timeout(std::time::Duration::from_secs(60))
-        .map_err(|_| waypilot_providers::ProviderError::Consent)?;
-    Ok(())
+        .map_err(|_| waypilot_providers::ProviderError::Consent.into())
 }
 
 struct Pending {
@@ -97,7 +99,7 @@ struct Pending {
     result: mpsc::Receiver<Completion>,
     model: Option<String>,
     preview: Option<mpsc::Receiver<Preview>>,
-    approval: Option<mpsc::Sender<()>>,
+    approval: Option<mpsc::Sender<Option<std::time::Instant>>>,
     observed: Option<mpsc::Receiver<LumaGrid>>,
     preview_info: Option<PreviewInfo>,
     retaking: bool,
@@ -116,6 +118,7 @@ pub struct Runtime {
     live_target: Option<LiveTarget>,
     walk: Option<walkthrough::Walkthrough>,
     watch: Option<watch::Watch>,
+    automation: Option<Automation>,
     baseline: Option<Arc<LumaGrid>>,
 }
 
@@ -135,7 +138,7 @@ pub enum Resume {
 
 impl Runtime {
     pub fn pause(&mut self) -> bool {
-        self.stop_watching();
+        self.end_mode();
         self.state.pause()
     }
 
@@ -181,15 +184,16 @@ impl Runtime {
     }
 
     pub fn prev_step(&mut self) -> bool {
-        self.stop_watching();
+        self.end_mode();
         self.state.prev_step()
     }
     pub fn next_step(&mut self) -> bool {
-        self.stop_watching();
+        self.end_mode();
         self.state.next_step()
     }
 
     fn discard_work(&mut self) {
+        self.automation = None;
         self.stop_watching();
         self.walk = None;
         self.baseline = None;
@@ -259,8 +263,11 @@ impl Runtime {
     }
 
     pub fn approve_preview(&mut self) {
+        if self.mode() == Mode::Continuous {
+            return;
+        }
         if let Some(tx) = self.pending.as_mut().and_then(|p| p.approval.take()) {
-            let _ = tx.send(());
+            let _ = tx.send(None);
         }
     }
 
@@ -325,10 +332,17 @@ impl Runtime {
         } else {
             None
         };
+        let automatic = matches!(prompt, Prompt::Follow(Feedback::Changed));
         let name = provider.label();
         let Some(walk) = self.prepare(prompt, name.clone()) else {
             return;
         };
+        let mut lease = self.automation.take().filter(|_| automatic);
+        if let Some(run) = &mut lease
+            && !run.reserve(std::time::Instant::now())
+        {
+            return;
+        }
         let context = walk.clone();
         let (observed, baseline) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
@@ -347,9 +361,12 @@ impl Runtime {
             drop(frame);
             cancel.check()?;
             if let Request::Codex(gate) = &mut provider {
-                await_consent(tx, marked.png(), PreviewInfo::new(stamp, similar))?;
+                let deadline = await_consent(tx, marked.png(), PreviewInfo::new(stamp, similar))?;
                 cancel.check()?;
-                gate.grant_for_session("codex");
+                match deadline {
+                    Some(until) => gate.grant_until("codex", until),
+                    None => gate.grant_for_session("codex"),
+                }
             }
             Ok(waypilot_providers::guide(
                 provider,
@@ -360,6 +377,7 @@ impl Runtime {
             )?)
         });
         if let Some(pending) = self.pending.as_mut() {
+            self.automation = lease;
             self.baseline = previous;
             pending.retaking = retaking;
             pending.observed = Some(baseline);
@@ -475,11 +493,15 @@ impl Runtime {
         }
         Some(match result {
             Ok(plan) => {
+                if self.remaining_turns() == 0 {
+                    self.automation = None;
+                }
                 self.baseline = observed.map(Arc::new);
                 self.state.apply_plan(generation, plan);
                 Ok(())
             }
             Err(err) => {
+                self.automation = None;
                 if !self.recover(generation) {
                     self.clear_annotations();
                 }

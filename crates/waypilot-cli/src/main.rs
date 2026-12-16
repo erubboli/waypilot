@@ -48,7 +48,7 @@ enum Commands {
         /// Use synthetic offline desktop fixture instead of live Hyprland window capture.
         #[arg(long)]
         demo: bool,
-        /// Enable ChatGPT via the Codex CLI. Each cloud request requires confirmation.
+        /// Enable ChatGPT via Codex. Per-frame confirmation unless you opt into bounded Continuous mode.
         #[arg(long, value_parser=["codex"], conflicts_with_all=["demo","show_demo_overlay","ollama"])]
         provider: Option<String>,
         /// Enable Ask Ollama with a local vision model during explicit window sharing.
@@ -92,6 +92,10 @@ enum Commands {
     Stop,
     /// Toggle live UI scan overlay on a running Waypilot GUI instance.
     ToggleDemo,
+    /// Tuck or restore the running HUD without changing its task.
+    ToggleHud,
+    /// Request the next observation in an active walkthrough. Never approves a preview.
+    Continue,
 }
 
 fn main() -> ExitCode {
@@ -314,6 +318,23 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     eprintln!("Grounding failed: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some(command @ (Commands::ToggleHud | Commands::Continue)) => {
+            let control = if matches!(command, Commands::ToggleHud) {
+                ControlCommand::ToggleHud
+            } else {
+                ControlCommand::Continue
+            };
+            match send_control_command(&control) {
+                Ok(ack) => {
+                    println!("{ack}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
                     ExitCode::FAILURE
                 }
             }

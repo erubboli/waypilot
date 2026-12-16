@@ -172,6 +172,9 @@ impl UiState {
                         return;
                     };
                     let cue = result.filter(|_| s.overlay.pin_to_monitor(&target.monitor.name));
+                    if let Some(hit) = &cue {
+                        s.dock.avoid_control(&target.monitor, hit.target_bounds);
+                    }
                     if let Some(search) = &mut s.targets.search {
                         search.result = Some(cue);
                     }
