@@ -143,7 +143,12 @@ fn draw_annotation(
     let (fr, fg, fb) = OmarchyTheme::parse_rgb_f64(&theme.foreground);
 
     match ann.kind {
-        AnnotationKind::Ring => {
+        AnnotationKind::Ring | AnnotationKind::MenuPreview => {
+            let (gr, gg, gb) = if ann.kind == AnnotationKind::MenuPreview {
+                (yr, yg, yb)
+            } else {
+                (gr, gg, gb)
+            };
             let pad = 5.0;
             let rx = rect.x - pad;
             let ry = rect.y - pad;

@@ -1,5 +1,6 @@
-//! Read-only, per-request AT-SPI discovery. Never read text contents or values.
+//! Read-only AT-SPI discovery and a separate, opt-in menu navigation capability.
 mod bus;
+pub use bus::menus;
 #[cfg(test)]
 mod tests;
 

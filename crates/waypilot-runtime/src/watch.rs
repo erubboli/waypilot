@@ -69,7 +69,11 @@ impl Runtime {
         self.watch = None;
     }
     pub fn watch_once(&mut self, sample: WindowSample) {
-        if self.walk.is_none() || self.state.phase != SessionPhase::Guiding || self.watching() {
+        if self.navigation.is_some()
+            || self.walk.is_none()
+            || self.state.phase != SessionPhase::Guiding
+            || self.watching()
+        {
             return;
         }
         let Some(base) = self.baseline.clone() else {

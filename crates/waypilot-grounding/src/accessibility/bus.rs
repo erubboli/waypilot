@@ -14,6 +14,7 @@ use atspi::{
 use futures_util::{StreamExt, stream};
 use std::collections::HashSet;
 
+pub mod menus;
 #[cfg(test)]
 mod tests;
 
@@ -26,12 +27,16 @@ pub(super) async fn scan(
     monitor: &MonitorInfo,
     exclusion: Option<LogicalRect>,
 ) -> zbus::Result<(Status, Vec<GroundedElement>)> {
+    let bus = connect().await?;
+    scan_bus(&bus, window, monitor, exclusion).await
+}
+
+async fn connect() -> zbus::Result<Connection> {
     let session = Connection::session().await?;
     let address = BusProxy::new(&session).await?.get_address().await?;
-    let bus = zbus::connection::Builder::address(address.as_str())?
+    zbus::connection::Builder::address(address.as_str())?
         .build()
-        .await?;
-    scan_bus(&bus, window, monitor, exclusion).await
+        .await
 }
 
 async fn scan_bus(
@@ -40,17 +45,7 @@ async fn scan_bus(
     monitor: &MonitorInfo,
     exclusion: Option<LogicalRect>,
 ) -> zbus::Result<(Status, Vec<GroundedElement>)> {
-    let root = AccessibleProxy::builder(bus)
-        .destination("org.a11y.atspi.Registry")?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .await?;
-    let dbus = DBusProxy::new(bus).await?;
-    let apps = root.get_children().await?;
-    if apps.len() > MAX_NODES {
-        return Ok((Status::Unmatched, vec![]));
-    }
-    let Some(target) = find_window(bus, &dbus, apps, window).await else {
+    let Some(target) = resolve(bus, window).await? else {
         return Ok((Status::Unmatched, vec![]));
     };
     let result = walk(bus, &target, window, monitor, exclusion).await;
@@ -59,6 +54,20 @@ async fn scan_bus(
         return Ok((Status::Unmatched, vec![]));
     }
     Ok(result)
+}
+
+async fn resolve(bus: &Connection, window: &WindowInfo) -> zbus::Result<Option<ObjectRefOwned>> {
+    let root = AccessibleProxy::builder(bus)
+        .destination("org.a11y.atspi.Registry")?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await?;
+    let dbus = DBusProxy::new(bus).await?;
+    let apps = root.get_children().await?;
+    if apps.len() > MAX_NODES {
+        return Ok(None);
+    }
+    Ok(find_window(bus, &dbus, apps, window).await)
 }
 
 async fn accessible_name(bus: &Connection, node: &ObjectRefOwned) -> Option<String> {

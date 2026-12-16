@@ -65,6 +65,7 @@ impl Runtime {
     /// visual evidence immediately. The stream refuses reads until fresh video
     /// arrives, and actual revocation still erases the entire walkthrough.
     pub fn recheck_shared(&mut self) {
+        self.end_navigation();
         self.automation = None;
         self.stop_watching();
         // A pop-up can close while the next preview is being prepared. Revoke
@@ -127,6 +128,26 @@ mod tests {
         rt.walk = rt.prepare(Prompt::New("Save a copy".into()), "codex".into());
         rt
     }
+    #[test]
+    fn navigation_is_one_shot_and_excludes_automatic_mode() {
+        let mut rt = ready();
+        rt.automation = Some(super::super::Automation::new(
+            super::super::Mode::Continuous,
+        ));
+        let token = super::super::Cancellation::default();
+        assert!(!rt.begin_navigation(token.clone()));
+        rt.end_mode();
+        assert!(rt.begin_navigation(token.clone()));
+        assert!(!rt.begin_navigation(token.clone()));
+        rt.emergency_stop();
+        assert!(token.check().is_err());
+        assert_eq!(
+            rt.state.mode,
+            waypilot_core::session::OperatingMode::GuidanceOnly
+        );
+        assert!(!rt.begin_navigation(Default::default()));
+    }
+
     #[test]
     fn follows_the_displayed_step_and_bounds_memory() {
         let mut rt = ready();

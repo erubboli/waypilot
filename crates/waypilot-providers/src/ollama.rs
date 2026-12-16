@@ -133,6 +133,7 @@ pub(super) fn schema() -> Value {
             "type":"object","additionalProperties":false,"required":["instruction","confidence"],"properties":{
                 "instruction":{"type":"string"},"confidence":{"type":"number","minimum":0,"maximum":1},
                 "target_element_id":{"type":"integer","minimum":1},
+                "menu_path":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":3},
                 "fallback_box_1000":{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":4,"maxItems":4}
             }
         }}

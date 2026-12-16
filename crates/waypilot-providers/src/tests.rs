@@ -164,7 +164,7 @@ fn synthetic_window_to_grounded_guidance() {
     let (api, server) = server(vec![
         TAGS,
         SHOW,
-        r#"{"message":{"content":"{\"summary\":\"Export\",\"steps\":[{\"instruction\":\"Choose Export\",\"target_element_id\":1,\"confidence\":0.9},{\"instruction\":\"Check the dialog\",\"target_element_id\":999,\"confidence\":0.9}]}"},"done":true}"#,
+        r#"{"message":{"content":"{\"summary\":\"Export\",\"steps\":[{\"instruction\":\"Choose Export\",\"target_element_id\":1,\"menu_path\":[\"Export\",\"Images\"],\"confidence\":0.9},{\"instruction\":\"Check the dialog\",\"target_element_id\":999,\"confidence\":0.9}]}"},"done":true}"#,
     ]);
     let input = Input {
         question: "How do I save a copy?",
@@ -179,6 +179,16 @@ fn synthetic_window_to_grounded_guidance() {
     assert!(plan.steps.iter().all(|s| s.annotations.is_empty()));
     let target = plan.steps[0].snapshot_target.as_ref().unwrap();
     assert_eq!(target.label.as_deref(), Some("EXPORT"));
+    assert_eq!(target.menu_path, ["Export", "Images"]);
+    let wrong=Advice::parse(r#"{"summary":"Test","steps":[{"instruction":"Other","target_element_id":1,"menu_path":["Other"],"confidence":1.0}]}"#).unwrap().resolve(&marked,&Request::Ollama("vision".into()));
+    assert!(
+        wrong.steps[0]
+            .snapshot_target
+            .as_ref()
+            .unwrap()
+            .menu_path
+            .is_empty()
+    );
     assert!(plan.steps[1].snapshot_target.is_none());
     let pixels = target.highlighted_rgb();
     assert!(pixels.as_chunks::<3>().0.contains(&[0, 255, 210]));
