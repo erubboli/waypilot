@@ -732,7 +732,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
     top_row.append(&shot_btn);
     top_row.append(&help_btn);
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-    let dock = dock::Controls::new(
+    let mut dock = dock::Controls::new(
         &pill_win,
         anchored,
         &top_row,
@@ -746,6 +746,10 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) {
             body.clone().upcast(),
         ],
     );
+    // Keep the ribbon visible during the first local pointer lookup.
+    if anchored && options.virtual_pointer {
+        dock.change(true, false);
+    }
     top_row.append(&stop_btn);
     top_row.append(&quit_btn);
 

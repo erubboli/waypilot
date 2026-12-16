@@ -28,6 +28,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run unit and integration tests
         run: cargo test --workspace
+      - name: Locate small ribbon labels on mixed light and dark surfaces
+        run: cargo test --locked -p waypilot-grounding --lib dark_ribbon -- --ignored
       - name: Verify synthetic PipeWire capture and OCR
         run: cargo test --locked -p waypilot-grounding --test pipewire -- --ignored
         timeout-minutes: 3
