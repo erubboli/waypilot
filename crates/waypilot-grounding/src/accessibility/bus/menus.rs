@@ -33,7 +33,10 @@ pub struct Review {
     created: Instant,
 }
 
-async fn children(bus: &Connection, node: &ObjectRefOwned) -> Option<Vec<ObjectRefOwned>> {
+pub(super) async fn children(
+    bus: &Connection,
+    node: &ObjectRefOwned,
+) -> Option<Vec<ObjectRefOwned>> {
     let items = node
         .as_accessible_proxy(bus)
         .await
@@ -99,7 +102,10 @@ async fn named(bus: &Connection, parent: &ObjectRefOwned, label: &str) -> Option
     hit
 }
 
-async fn actions<'a>(bus: &'a Connection, node: &'a ObjectRefOwned) -> Option<ActionProxy<'a>> {
+pub(super) async fn single_action<'a>(
+    bus: &'a Connection,
+    node: &'a ObjectRefOwned,
+) -> Option<(ActionProxy<'a>, String)> {
     let proxy = ActionProxy::builder(bus)
         .destination(node.name()?.clone())
         .ok()?
@@ -113,8 +119,13 @@ async fn actions<'a>(bus: &'a Connection, node: &'a ObjectRefOwned) -> Option<Ac
     let [only] = list.as_slice() else {
         return None;
     };
+    Some((proxy, only.name.to_ascii_lowercase()))
+}
+
+async fn actions<'a>(bus: &'a Connection, node: &'a ObjectRefOwned) -> Option<ActionProxy<'a>> {
+    let (proxy, name) = single_action(bus, node).await?;
     matches!(
-        only.name.to_ascii_lowercase().as_str(),
+        name.as_str(),
         "click" | "open" | "expand" | "press" | "showmenu" | "activate"
     )
     .then_some(proxy)

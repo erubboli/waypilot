@@ -1,10 +1,11 @@
-use super::{Search, UiState, menus, query_live_desktop_context};
+use super::{Proposal, Search, UiState, controls, query_live_desktop_context};
 use gtk4::{gio, glib, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 use waypilot_core::worker::Cancellation;
 use waypilot_hyprland::ipc::{
     parse_active_window_json, resolve_hyprland_sockets, send_socket_request,
 };
+use waypilot_runtime::menus;
 use waypilot_runtime::{LocalLookup, Mode};
 
 pub(super) struct Controls {
@@ -45,16 +46,35 @@ impl Controls {
             return;
         };
         let win = &search.target.window;
+        let label = &search.target.label;
+        let (summary, approve) = match &search.proposal {
+            Some(Proposal::Menus(path)) => (
+                format!(
+                    "{} · Expand menus only, stop before commands.",
+                    path.join(" → ")
+                ),
+                "Open menus once",
+            ),
+            Some(Proposal::Press) => (format!("Press “{label}” once."), "Press button once"),
+            Some(Proposal::SetChecked(true)) => {
+                (format!("“{label}” · unchecked → checked"), "Check once")
+            }
+            Some(Proposal::SetChecked(false)) => {
+                (format!("“{label}” · checked → unchecked"), "Uncheck once")
+            }
+            None => {
+                self.card.set_visible(false);
+                return;
+            }
+        };
+        self.approve.set_label(approve);
         self.text.set_text(&format!(
-            "{} · {} · {}\n{}\nOnly expand menus. Stop before commands. No typing or extra upload.",
-            win.app_id,
-            win.title,
-            win.address,
-            search.route.join(" → ")
+            "{} · {} · {}\n{}",
+            win.app_id, win.title, win.address, summary
         ));
         self.approve.set_visible(!search.running);
         self.skip.set_label(if search.running {
-            "Stop navigation"
+            "Stop action"
         } else {
             "Skip"
         });
@@ -73,14 +93,18 @@ impl Point {
     }
 }
 
-fn execute(target: LocalLookup, review: menus::Review, cancel: Cancellation) -> menus::Outcome {
+fn execute(
+    target: LocalLookup,
+    review: controls::Review,
+    cancel: Cancellation,
+) -> controls::Outcome {
     let Ok((socket, _)) = resolve_hyprland_sockets() else {
-        return menus::Outcome::Stopped;
+        return controls::Outcome::Stopped;
     };
     let cursor =
         || serde_json::from_str::<Point>(&send_socket_request(&socket, "j/cursorpos").ok()?).ok();
     let Some(origin) = cursor() else {
-        return menus::Outcome::Stopped;
+        return controls::Outcome::Stopped;
     };
     review.execute(&cancel, || {
         let current = query_live_desktop_context()
@@ -97,12 +121,12 @@ fn execute(target: LocalLookup, review: menus::Review, cancel: Cancellation) -> 
 }
 
 impl UiState {
-    pub(super) fn menu_route(&self) -> Vec<String> {
+    pub(super) fn control_proposal(&self) -> Option<Proposal> {
         if self.session.mode() != Mode::Manual
             || self.session.watching()
             || self.session.goal() != Some(self.entry.text().as_str())
         {
-            return vec![];
+            return None;
         }
         let state = self.session.state();
         state
@@ -110,8 +134,7 @@ impl UiState {
             .as_ref()
             .and_then(|p| p.steps.get(state.current_step_idx))
             .and_then(|s| s.snapshot_target.as_ref())
-            .map(|target| target.menu_path.clone())
-            .unwrap_or_default()
+            .and_then(|target| target.proposal.clone())
     }
     pub(in crate::app) fn cancel_navigation(&mut self) {
         if self
@@ -144,10 +167,10 @@ impl UiState {
                 s.cancel_navigation();
                 return;
             };
-            let route = s.menu_route();
-            if route.is_empty()
+            let proposal = s.control_proposal();
+            if proposal.is_none()
                 || !s.targets.search.as_ref().is_some_and(|search| {
-                    search.target == target && search.route == route && search.review.is_some()
+                    search.target == target && search.proposal == proposal && search.review.is_some()
                 })
             {
                 s.cancel_navigation();
@@ -171,7 +194,7 @@ impl UiState {
                 let worker = token.clone();
                 let outcome = gio::spawn_blocking(move || execute(target, ticket, worker))
                     .await
-                    .unwrap_or(menus::Outcome::Unverified);
+                    .unwrap_or(controls::Outcome::Unverified);
                 if token.check().is_err() {
                     return;
                 }
@@ -182,17 +205,19 @@ impl UiState {
                 s.targets.search = None;
                 s.session.end_navigation();
                 s.status_notice = Some(match outcome {
-                    menus::Outcome::Opened(count) => {
+                    controls::Outcome::Checked(value)=>format!("Verified: checkbox is {}.",if value {"checked"} else {"unchecked"}),
+                    controls::Outcome::ButtonChanged=>"Pressed once. The button is now disabled. Use Continue to check the result.".into(),
+                    controls::Outcome::Menu(menus::Outcome::Opened(count)) => {
                         format!("Menus opened: {count}. Use Continue to check the new view.")
                     }
-                    menus::Outcome::StoppedBeforeCommand(count) => format!(
+                    controls::Outcome::Menu(menus::Outcome::StoppedBeforeCommand(count)) => format!(
                         "Menus opened: {count}. Stopped before a command or unverified item."
                     ),
-                    menus::Outcome::Stopped => {
-                        "Navigation stopped. Check the window, focus and menu labels.".into()
+                    controls::Outcome::Stopped | controls::Outcome::Menu(menus::Outcome::Stopped) => {
+                        "Stopped. The window, control state or focus may have changed.".into()
                     }
-                    menus::Outcome::Unverified => {
-                        "Could not confirm the menu opened. No retry was sent.".into()
+                    controls::Outcome::Unverified | controls::Outcome::Menu(menus::Outcome::Unverified) => {
+                        "Result unconfirmed. No retry was sent. Use Continue to check the current view.".into()
                     }
                 });
                 s.sync_widgets();

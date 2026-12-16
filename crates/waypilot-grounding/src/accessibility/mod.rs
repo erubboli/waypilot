@@ -1,6 +1,6 @@
 //! Read-only AT-SPI discovery and a separate, opt-in menu navigation capability.
 mod bus;
-pub use bus::menus;
+pub use bus::{controls, menus};
 #[cfg(test)]
 mod tests;
 

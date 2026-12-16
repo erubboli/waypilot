@@ -130,9 +130,15 @@ fn schema() -> serde_json::Value {
         "confidence",
         "target_element_id",
         "menu_path",
+        "control_intent",
         "fallback_box_1000"
     ]);
-    for key in ["target_element_id", "fallback_box_1000", "menu_path"] {
+    for key in [
+        "target_element_id",
+        "fallback_box_1000",
+        "menu_path",
+        "control_intent",
+    ] {
         let property = &mut item["properties"][key];
         let original = property.take();
         *property = json!({"anyOf":[original,{"type":"null"}]});

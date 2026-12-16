@@ -36,7 +36,7 @@ impl Thumbnail {
         SnapshotTarget {
             thumbnail: self.clone(),
             label,
-            menu_path: Vec::new(),
+            proposal: None,
             rect: [
                 left.saturating_sub(5),
                 top.saturating_sub(5),
@@ -47,14 +47,21 @@ impl Thumbnail {
     }
 }
 
+/// A suggestion for local inspection, never a grant to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Proposal {
+    Menus(Vec<String>),
+    Press,
+    SetChecked(bool),
+}
+
 #[derive(Clone, PartialEq)]
 pub struct SnapshotTarget {
     thumbnail: Thumbnail,
     rect: [u32; 4],
     /// Only local OCR marks supply names. Estimated boxes have no search label.
     pub label: Option<String>,
-    /// Suggested names only. Never an authorization or a desktop coordinate.
-    pub menu_path: Vec<String>,
+    pub proposal: Option<Proposal>,
 }
 impl std::fmt::Debug for SnapshotTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

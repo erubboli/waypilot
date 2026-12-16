@@ -2,9 +2,10 @@ mod navigation;
 use super::{SessionPhase, Share, UiState, query_live_desktop_context, truncate_str};
 use gtk4::{gdk, gio, glib, prelude::*};
 use std::{cell::RefCell, rc::Rc, time::Duration};
+use waypilot_core::snapshot::Proposal;
 use waypilot_core::{annotations::Annotation, worker::Cancellation};
 use waypilot_runtime::LocalLookup;
-use waypilot_runtime::menus;
+use waypilot_runtime::controls;
 
 pub(super) struct TargetPanel {
     picture: gtk4::Picture,
@@ -18,9 +19,9 @@ struct Search {
     target: LocalLookup,
     cancel: Cancellation,
     result: Option<Option<Annotation>>,
-    review: Option<menus::Review>,
+    review: Option<controls::Review>,
     running: bool,
-    route: Vec<String>,
+    proposal: Option<Proposal>,
 }
 impl Drop for Search {
     fn drop(&mut self) {
@@ -39,7 +40,7 @@ impl TargetPanel {
         ));
         let find = gtk4::Button::new();
         find.set_visible(false);
-        find.set_tooltip_text(Some("Check the named app locally. A verified menu can be opened only after a separate approval. This never identifies the portal window."));
+        find.set_tooltip_text(Some("Check the named app locally. This never identifies the portal window. An action needs separate approval."));
         parent.append(&picture);
         parent.append(&find);
         let nav = navigation::Controls::new(parent);
@@ -85,7 +86,11 @@ impl UiState {
             .and_then(|plan| plan.steps.get(state.current_step_idx))
             .and_then(|step| step.snapshot_target.as_ref());
         let key = target.map(|_| (state.generation(), state.current_step_idx));
-        let has_route = target.is_some_and(|t| !t.menu_path.is_empty());
+        let proposed = target.and_then(|t| t.proposal.as_ref()).map(|p| match p {
+            Proposal::Menus(_) => "Review menu navigation",
+            Proposal::Press => "Review button",
+            Proposal::SetChecked(_) => "Review checkbox",
+        });
         let eligible = self.session.mode() == waypilot_runtime::Mode::Manual
             && !self.session.watching()
             && self.session.goal() == Some(self.entry.text().as_str());
@@ -114,7 +119,7 @@ impl UiState {
             .as_ref()
             .is_some_and(|s| s.cancel.check().is_err())
             || panel.search.as_ref().map(|s| &s.target) != lookup.as_ref()
-            || (!eligible && panel.search.as_ref().is_some_and(|s| !s.route.is_empty()))
+            || (!eligible && panel.search.as_ref().is_some_and(|s| s.proposal.is_some()))
         {
             panel.search = None;
         }
@@ -131,10 +136,8 @@ impl UiState {
             truncate_str(&target.window.title, 25)
         );
         let Some(search) = &panel.search else {
-            if eligible && has_route {
-                panel
-                    .find
-                    .set_label(&format!("Review menu navigation · {action}"));
+            if eligible && let Some(kind) = proposed {
+                panel.find.set_label(&format!("{kind} · {action}"));
             } else {
                 panel.find.set_label(&action);
             }
@@ -143,11 +146,11 @@ impl UiState {
         };
         panel.find.set_sensitive(false);
         if search.running {
-            panel.find.set_label("Navigating menus · Esc stops");
+            panel.find.set_label("Checking action · Esc stops");
             return None;
         }
         if search.review.is_some() {
-            panel.find.set_label("Verified menu · approval required");
+            panel.find.set_label("Verified control · approval required");
             return search.result.clone().flatten();
         }
         match &search.result {
@@ -158,10 +161,10 @@ impl UiState {
                 .find
                 .set_label("No unique accessible match · snapshot only"),
             Some(Some(cue)) => {
-                panel.find.set_label(if search.route.is_empty() {
+                panel.find.set_label(if search.proposal.is_none() {
                     "Local accessibility match · highlighted for 3 seconds"
                 } else {
-                    "No verified menu action · highlight only"
+                    "No eligible change · highlight only"
                 });
                 return Some(cue.clone());
             }
@@ -179,11 +182,11 @@ impl UiState {
             let Some(target) = s.local_lookup() else {
                 return;
             };
-            let route = s.menu_route();
+            let proposal = s.control_proposal();
             let cancel = Cancellation::default();
             s.status_notice = None;
             s.targets.search = Some(Search {
-                route: route.clone(),
+                proposal: proposal.clone(),
                 review: None,
                 running: false,
                 target: target.clone(),
@@ -200,19 +203,22 @@ impl UiState {
                     if current().as_ref() != Some(&target) {
                         return None;
                     }
-                    let review =
-                        if !route.is_empty() && route[0].eq_ignore_ascii_case(&target.label) {
-                            menus::review(&target.window, &target.monitor, &route, &worker)
-                        } else {
-                            None
-                        };
+                    let review = proposal.as_ref().and_then(|intent| {
+                        controls::review(
+                            &target.window,
+                            &target.monitor,
+                            &target.label,
+                            intent,
+                            &worker,
+                        )
+                    });
                     let cue = if let Some(ticket) = &review {
                         Annotation {
-                            id: "menu-preview".into(),
+                            id: "action-preview".into(),
                             label: target.label.clone(),
                             target_bounds: ticket.bounds(),
                             confidence: 1.,
-                            kind: waypilot_core::annotations::AnnotationKind::MenuPreview,
+                            kind: waypilot_core::annotations::AnnotationKind::ActionPreview,
                         }
                     } else {
                         target.search(&worker)?

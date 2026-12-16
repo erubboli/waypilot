@@ -12,7 +12,7 @@ See [ROADMAP.md](ROADMAP.md) for the full product and engineering architecture.
 |---|---|
 | `crates/waypilot-core` | Session state machine, sensitive-window shield policy, Omarchy `colors.toml` theme parser, coordinate transforms, annotation primitives, offline demo fixtures |
 | `crates/waypilot-perception` | XDG ScreenCast and PipeWire via GStreamer, on-demand `grim` regions and validated RGB frames |
-| `crates/waypilot-grounding` | Read-only AT-SPI2 control discovery, tiled Tesseract OCR, ephemeral cache and label matching |
+| `crates/waypilot-grounding` | AT-SPI2 discovery and supervised actions, tiled Tesseract OCR, ephemeral cache and label matching |
 | `crates/waypilot-providers` | Local Ollama and opt-in ChatGPT via Codex, with structured guidance validation |
 | `crates/waypilot-runtime` | Headless scan orchestration, cancellation, shield transitions and result delivery for the HUD |
 | `crates/waypilot-hyprland` | Direct UNIX socket Hyprland IPC client (`.socket.sock` & `.socket2.sock`), portal/PipeWire/AT-SPI/OCR capability prober, read-only `omarchy-agent` detector |
@@ -86,7 +86,7 @@ target/debug/waypilot gui --ollama gemma3:4b
 
 `providers test` checks model metadata, not inference. Choose **Share window**, select one non-sensitive application, then ask a question such as “How can I save a copy?” with **Ask Ollama** or Enter. **Scan UI** still uses OCR only. Outside active portal sharing the prompt is **Locate** and doesn't call Ollama. Demo and automatic startup scans cannot be combined with `--ollama`.
 
-Each question sends one marked PNG (up to 1568 pixels on its longest side), a table of up to 128 OCR labels and the question to `127.0.0.1:11434`. HTTP proxies, redirects and models identified as remote are disabled. Use a server you control: the client cannot verify what another process does with its inputs. No model output can operate the desktop. Press `Esc` to cancel and stop sharing.
+Each question sends one marked PNG (up to 1568 pixels on its longest side), a table of up to 128 OCR labels and the question to `127.0.0.1:11434`. HTTP proxies, redirects and models identified as remote are disabled. Use a server you control: the client cannot verify what another process does with its inputs. Model output alone cannot operate the desktop. Press `Esc` to cancel and stop sharing.
 
 The HUD shows the validated steps once streaming is complete. Positions are relative to the shared snapshot, not the current desktop. Unknown IDs and confidence below 0.70 produce no position. A valid model box without an ID is labeled as an estimate. After changing menus or windows, ask again for a fresh observation.
 
@@ -140,6 +140,14 @@ In **Manual** mode, share a trusted native Wayland app with a traditional menu b
 3. Move the pointer away to interrupt navigation, use **Stop navigation**, or press **Esc** in the HUD to end sharing. Stopping cannot undo an already dispatched menu expansion. Use **Continue** for another observation.
 
 This is not general pointer or keyboard automation. Only native menu branches with supported accessibility actions are eligible. The application must expose its menu bar and children, and report expansion or newly visible items. Web menus, unsupported toolkits and unverified targets remain guidance-only. The focus and cursor checks run between actions; Waypilot can detect keyboard input in its own HUD, not all keystrokes in other applications. No menu approval starts a model request.
+
+## Press a button or change a checkbox
+
+In **Manual** mode, try “Turn on Word wrap” with the **Word wrap** checkbox visible, or “Press Preview” with a visible **Preview** button. When the model identifies a supported label, choose **Review checkbox** or **Review button**. Waypilot independently looks up the named control in the focused native Wayland app. Verify the window, amber highlight and proposed change before approving it once. Use **Skip** to cancel.
+
+The first version supports a limited set of English names for navigation and display controls, including Preview, Zoom In, Zoom Out, Settings, Word wrap, Show line numbers, Show grid and Match case. It does not activate arbitrary labels, type text or submit forms. The application defines what its buttons actually do; use trusted apps only. A control must be unique, visible, enabled, and expose the expected accessibility role and action. Ambiguous, already-satisfied, unsupported or stale requests never get a fallback coordinate click.
+
+Waypilot checks the requested checkbox state again before dispatch and reads it back afterward. A button press can open another window or leave no observable change. If the result is unconfirmed, check the app and use **Continue**. Waypilot does not repeat an uncertain press. Cloud consent and Continuous mode never grant control permission.
 
 ## Inspect controls without a screenshot
 

@@ -371,7 +371,7 @@ impl UiState {
                 self.phase_chip.set_text(
                     if session.mode == waypilot_core::session::OperatingMode::SupervisedInteraction
                     {
-                        "OPENING MENUS"
+                        "ACTING"
                     } else if self.session.mode() == waypilot_runtime::Mode::Continuous {
                         if self.codex {
                             "AUTO · CLOUD"

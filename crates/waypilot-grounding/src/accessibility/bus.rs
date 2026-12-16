@@ -14,6 +14,7 @@ use atspi::{
 use futures_util::{StreamExt, stream};
 use std::collections::HashSet;
 
+pub mod controls;
 pub mod menus;
 #[cfg(test)]
 mod tests;
