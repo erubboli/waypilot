@@ -148,6 +148,162 @@ fn visual_hint_to_real_window_scan_and_guarded_dispatch() {
 }
 
 #[test]
+#[ignore = "requires a private headless XWayland start window with no Hyprland IPC"]
+fn blank_template_fixture() {
+    assert_eq!(
+        std::env::var("XDG_RUNTIME_DIR").as_deref(),
+        Ok("/run/fixture")
+    );
+    assert_eq!(std::env::var("HOME").as_deref(), Ok("/home/fixture"));
+    assert!(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none());
+    let goal = "create a new document blank";
+    let (mut rt, mut ctx) = fixture(&[("Blank document", Proposal::Press)], goal);
+    let win = ctx.active_window.as_mut().unwrap();
+    win.xwayland = true;
+    win.title = "WordCraft".into();
+    win.app_id = "ai.storyteller.wordcraft".into();
+    win.bounds = LogicalRect::new(0., 0., 984., 1102.);
+    ctx.workspace_windows = vec![win.clone()];
+    let mon = &mut ctx.monitors[0];
+    mon.x = 0;
+    mon.y = 0;
+    mon.scale = 1.25;
+    mon.pixel_width = 1230;
+    mon.pixel_height = 1378;
+    mon.name = "HEADLESS-1".into();
+    ctx.focused_monitor = Some(mon.clone());
+    let cancel = Cancellation::default();
+    rt.state.active_plan.as_mut().unwrap().steps[0]
+        .snapshot_target
+        .as_mut()
+        .unwrap()
+        .pointer_hint = true;
+    let task = rt
+        .suggested_task(&ctx, goal)
+        .expect("blank template eligible");
+    let grant = rt.authorize_click(&ctx, goal, &task, cancel).unwrap();
+    let result = grant
+        .run(
+            LogicalRect::new(200., 880., 580., 200.),
+            || true,
+            |cue| {
+                assert!(cue.target_bounds.contains(310., 269.));
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        Report::Click(Err(waypilot_hyprland::pointer::Error::Unavailable))
+    );
+    rt.end_navigation();
+    assert!(rt.suggested_task(&ctx, goal).is_none());
+}
+
+#[test]
+fn scope_survives_only_the_exact_preview_and_matching_model_suggestion() {
+    let goal = "create a new document blank";
+    let (mut rt, ctx) = fixture(&[("Blank document", Proposal::Press)], goal);
+    let mut plan = rt.state.active_plan.take().unwrap();
+    plan.steps[0].snapshot_target.as_mut().unwrap().pointer_hint = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    rt.start(move |_| {
+        let mut info = crate::PreviewInfo::new(crate::FrameStamp::default(), false);
+        info.click_label = Some("Blank document".into());
+        crate::await_consent(tx, b"frame", info)?;
+        Ok(plan)
+    });
+    rt.walk = rt.prepare(crate::Prompt::New(goal.into()), "codex".into());
+    rt.pending.as_mut().unwrap().preview = Some(rx);
+    let start = Instant::now();
+    while rt.take_preview().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
+    assert!(rt.preview_click(&ctx, "different").is_none());
+    let scope = rt.preview_click(&ctx, goal).unwrap();
+    rt.approve_preview();
+    assert!(rt.preview_click(&ctx, goal).is_none());
+    loop {
+        if let Some(result) = rt.poll() {
+            result.unwrap();
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::yield_now();
+    }
+    assert!(rt.navigation.is_none());
+    let mut task = rt.suggested_task(&ctx, goal).unwrap();
+    assert!(scope.matches(&task));
+    task.generation += 1;
+    assert!(!scope.matches(&task));
+    task.generation -= 1;
+    task.target.label = "Preview".into();
+    assert!(!scope.matches(&task));
+    task.target.label = "Blank document".into();
+    task.target.window.address.push('1');
+    assert!(!scope.matches(&task));
+}
+
+#[test]
+fn preview_only_offers_one_user_named_control_and_never_a_guess() {
+    let candidate = |goal: &str, targets: &[&str]| named_control(goal, targets.iter().copied());
+    assert_eq!(
+        candidate("create a new document blank", &["Recent", "Blank document"]).as_deref(),
+        Some("Blank document")
+    );
+    assert_eq!(candidate("make the page larger", &["Zoom In"]), None);
+    assert_eq!(
+        candidate("blank document", &["Blank document", "Blank document"]),
+        None
+    );
+    assert_eq!(
+        candidate("open settings and zoom in", &["Settings", "Zoom In"]),
+        None
+    );
+    assert_eq!(candidate("delete file", &["Delete file"]), None);
+}
+
+#[test]
+fn run_click_requires_the_reviewed_goal_window_and_unused_turn() {
+    let (mut rt, mut ctx) = fixture(&[("Blank document", Proposal::Press)], "start fresh");
+    rt.state.active_plan.as_mut().unwrap().steps[0]
+        .snapshot_target
+        .as_mut()
+        .unwrap()
+        .pointer_hint = true;
+    let task = rt.suggested_task(&ctx, "start fresh").unwrap();
+    assert!(
+        rt.authorize_click(&ctx, "changed", &task, Cancellation::default())
+            .is_none()
+    );
+    let win = ctx.active_window.clone();
+    ctx.active_window = None;
+    assert!(
+        rt.authorize_click(&ctx, "start fresh", &task, Cancellation::default())
+            .is_none()
+    );
+    ctx.active_window = win;
+    let grant = rt
+        .authorize_click(&ctx, "start fresh", &task, Cancellation::default())
+        .unwrap();
+    rt.emergency_stop();
+    assert!(
+        grant
+            .run(
+                LogicalRect::new(0., 0., 1., 1.),
+                || panic!("cancelled"),
+                |_| panic!("cancelled")
+            )
+            .is_err()
+    );
+    assert!(
+        rt.authorize_click(&ctx, "start fresh", &task, Cancellation::default())
+            .is_none()
+    );
+}
+
+#[test]
 fn reject_partial_plans_changed_goals_and_mixed_authority() {
     let a = ("Show grid", Proposal::SetChecked(true));
     let b = ("Theme", Proposal::Select);

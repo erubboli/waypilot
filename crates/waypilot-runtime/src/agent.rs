@@ -17,6 +17,70 @@ use waypilot_core::{
 mod tests;
 
 const LIMIT: usize = 3;
+
+// This only names an optional checkbox. Text matching never grants permission.
+pub(super) fn named_control<'a>(
+    goal: &str,
+    labels: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let words = goal
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let mut matches = labels.filter(|label| {
+        controls::allowed_control(label, &Proposal::Press)
+            && label
+                .split_whitespace()
+                .all(|word| words.iter().any(|w| word.eq_ignore_ascii_case(w)))
+    });
+    let single = matches.next()?;
+    matches.next().is_none().then(|| single.to_string())
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ClickScope {
+    generation: u64,
+    goal: String,
+    target: LocalLookup,
+}
+impl ClickScope {
+    pub fn target(&self) -> &LocalLookup {
+        &self.target
+    }
+    pub fn matches(&self, task: &Task) -> bool {
+        task.visual()
+            && task.generation == self.generation
+            && task.goal == self.goal
+            && self.target == task.target
+    }
+}
+impl Runtime {
+    pub fn preview_click(&self, ctx: &DesktopContext, goal: &str) -> Option<ClickScope> {
+        if !self.awaiting_approval()
+            || self.goal() != Some(goal)
+            || self.mode() != Mode::Manual
+            || ctx.monitors.len() != 1
+        {
+            return None;
+        }
+        let label = self
+            .pending
+            .as_ref()?
+            .preview_info
+            .as_ref()?
+            .click_label
+            .as_ref()?;
+        let target = LocalLookup::for_pointer(ctx, label)?;
+        if !displayable(&target.window.app_id, 96) || !displayable(&target.window.title, 160) {
+            return None;
+        }
+        Some(ClickScope {
+            generation: self.state.generation(),
+            goal: goal.into(),
+            target,
+        })
+    }
+}
 #[derive(Clone, PartialEq)]
 pub struct Task {
     generation: u64,
@@ -94,6 +158,37 @@ impl Runtime {
 }
 
 impl Runtime {
+    /// Authorize one named foreground click, not a coordinate or an open-ended
+    /// instruction. Consume the observation even if local validation later fails.
+    pub fn authorize_click(
+        &mut self,
+        ctx: &DesktopContext,
+        goal: &str,
+        task: &Task,
+        cancel: Cancellation,
+    ) -> Option<ClickGrant> {
+        if !task.visual()
+            || self.visual_attempted()
+            || self.suggested_task(ctx, goal).as_ref() != Some(task)
+            || !self.begin_navigation(cancel.clone())
+        {
+            emit(Event::Review {
+                action: Code::Click,
+                state: Code::Rejected,
+            });
+            return None;
+        }
+        self.visual_attempt = Some(self.state.generation());
+        emit(Event::Review {
+            action: Code::Click,
+            state: Code::Approved,
+        });
+        Some(ClickGrant {
+            task: task.clone(),
+            cancel,
+            started: Instant::now(),
+        })
+    }
     /// Consume the exact review once. The cancellation token is shared with
     /// session revocation; neither a provider response nor a preview starts work.
     pub fn approve_task(
@@ -130,6 +225,38 @@ impl Runtime {
         Some(Approved { review, cancel })
     }
 }
+pub struct ClickGrant {
+    task: Task,
+    cancel: Cancellation,
+    started: Instant,
+}
+impl ClickGrant {
+    pub fn run(
+        self,
+        hud: LogicalRect,
+        focused: impl Fn() -> bool,
+        preview: impl FnOnce(Annotation) -> bool,
+    ) -> Result<Report, &'static str> {
+        let deadline = self.started + Duration::from_secs(10);
+        let guard = || Instant::now() < deadline && focused() && Instant::now() < deadline;
+        let review = self.task.review_click(&self.cancel, guard, hud)?;
+        let cue = review
+            .annotations()
+            .next()
+            .ok_or("No verified target. Nothing clicked.")?;
+        if !guard() || !preview(cue) || !guard() || self.cancel.check().is_err() {
+            return Err(
+                "Click cancelled before dispatch. Check the window and try a fresh observation.",
+            );
+        }
+        Ok(Approved {
+            review,
+            cancel: self.cancel,
+        }
+        .run(guard, |_| {}))
+    }
+}
+
 pub struct Approved {
     review: Review,
     cancel: Cancellation,

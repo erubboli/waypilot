@@ -62,6 +62,7 @@ pub use waypilot_providers::Request;
 type Completion = Result<GuidancePlan, RuntimeError>;
 
 struct PreviewInfo {
+    click_label: Option<String>,
     caption: String,
     similar: bool,
 }
@@ -77,7 +78,11 @@ impl PreviewInfo {
         } else {
             caption.push_str(" Review before sending. Preview expires in 60 seconds.");
         }
-        Self { caption, similar }
+        Self {
+            click_label: None,
+            caption,
+            similar,
+        }
     }
 }
 
@@ -412,12 +417,21 @@ impl Runtime {
                 emit(Event::Consent {
                     state: Code::Waiting,
                 });
-                let deadline = await_consent(tx, marked.png(), PreviewInfo::new(stamp, similar))
-                    .inspect_err(|_| {
-                        emit(Event::Consent {
-                            state: Code::Revoked,
-                        })
-                    })?;
+                let mut info = PreviewInfo::new(stamp, similar);
+                if !automatic && context.history.is_empty() {
+                    info.click_label = agent::named_control(
+                        &context.goal,
+                        marked
+                            .elements()
+                            .iter()
+                            .map(|m| m.label.as_untrusted().as_str()),
+                    );
+                }
+                let deadline = await_consent(tx, marked.png(), info).inspect_err(|_| {
+                    emit(Event::Consent {
+                        state: Code::Revoked,
+                    })
+                })?;
                 emit(Event::Consent {
                     state: Code::Approved,
                 });

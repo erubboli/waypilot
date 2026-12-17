@@ -214,6 +214,7 @@ impl UiState {
     }
 
     fn desktop_changed(&mut self) {
+        self.disarm_click();
         if self.session.pointer_pending() {
             self.status_notice = Some(POINTER_INTERRUPTED.into());
         }
@@ -960,8 +961,8 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     cloud_consent.set_hexpand(true);
     approval_row.append(&retake);
     approval_row.append(&cloud_consent);
-    body.append(&approval_row);
     body.append(&drawer_revealer_box);
+    body.append(&approval_row);
     body.append(&screenshot_box);
     body.append(&shortcuts_box);
     pill_win.set_child(Some(&shell));
@@ -1067,6 +1068,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         let mut s = st.borrow_mut();
         s.check_shield();
         if !s.context_stale && matches!(s.share, Share::Active(..)) {
+            s.arm_named_click();
             s.session.approve_preview();
         }
         s.sync_widgets();
@@ -1188,6 +1190,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     yield_keys.connect_key_pressed(move |_, _, _, _| {
         if let Some(st) = weak.upgrade() {
             let mut s = st.borrow_mut();
+            s.key_interrupt_click();
             if s.session.pointer_pending() {
                 s.session.clear_annotations();
                 s.status_notice = Some("Pointer request interrupted.".into());
@@ -1280,8 +1283,13 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
                 s.sync_widgets();
             }
             if let Some(result) = s.session.poll() {
+                let run = s.take_named_click().filter(|_| result.is_ok());
                 s.status_notice = result.err().map(|err| err.to_string());
                 s.sync_widgets();
+                drop(s);
+                if let Some(armed) = run {
+                    UiState::start_task(&st, Some(armed));
+                }
             }
             glib::ControlFlow::Continue
         });
