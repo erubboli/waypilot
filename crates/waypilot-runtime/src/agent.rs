@@ -1,8 +1,9 @@
 //! A provider can suggest desired states, never supply an executable ticket.
 //! Resolve the entire scope against the named foreground app before approval.
-use super::{LocalLookup, Mode, Runtime, controls};
+use super::{LocalLookup, Mode, PointerReview, Runtime, controls};
 use controls::{Observation, Outcome};
 use std::time::{Duration, Instant};
+use waypilot_core::context::LogicalRect;
 use waypilot_core::diagnostics::{Code, Event, emit};
 use waypilot_core::{
     annotations::{Annotation, AnnotationKind},
@@ -26,6 +27,9 @@ pub struct Task {
 }
 
 impl Runtime {
+    pub fn visual_attempted(&self) -> bool {
+        self.visual_attempt == Some(self.state.generation())
+    }
     pub fn suggested_task(&self, ctx: &DesktopContext, goal: &str) -> Option<Task> {
         if self.mode() != Mode::Manual
             || self.watching()
@@ -42,6 +46,23 @@ impl Runtime {
         for step in steps {
             let mark = step.snapshot_target.as_ref()?;
             let label = mark.label.as_ref()?;
+            // Only one independently marked press can enter visual review.
+            // Never combine a model-directed click with a group of changes.
+            if steps.len() == 1
+                && mark.pointer_hint
+                && matches!(mark.proposal, None | Some(Proposal::Press))
+                && (controls::allowed_control(label, &Proposal::Press)
+                    || waypilot_core::snapshot::ribbon_tab(label))
+            {
+                if ctx.monitors.len() != 1
+                    || (self.visual_attempt == Some(self.state.generation())
+                        && self.navigation.is_none())
+                {
+                    return None;
+                }
+                changes.push((label.clone(), Proposal::Press));
+                break;
+            }
             let proposal = mark.proposal.as_ref()?;
             if !matches!(proposal, Proposal::SetChecked(_) | Proposal::Select)
                 || !controls::allowed_control(label, proposal)
@@ -53,7 +74,11 @@ impl Runtime {
             }
             changes.push((label.clone(), proposal.clone()));
         }
-        let target = LocalLookup::new(ctx, &changes[0].0)?;
+        let target = if changes[0].1 == Proposal::Press {
+            LocalLookup::for_pointer(ctx, &changes[0].0)?
+        } else {
+            LocalLookup::new(ctx, &changes[0].0)?
+        };
         // Never truncate or allow the app to add lines to the approval card.
         if !displayable(&target.window.app_id, 96) || !displayable(&target.window.title, 160) {
             return None;
@@ -78,12 +103,15 @@ impl Runtime {
         review: Review,
         cancel: Cancellation,
     ) -> Option<Approved> {
+        let visual = review.task.visual();
+        let action = if visual { Code::Click } else { Code::Group };
         if review.expired()
+            || (visual && self.visual_attempt == Some(self.state.generation()))
             || self.suggested_task(ctx, goal).as_ref() != Some(review.task.as_ref())
             || !self.begin_navigation(cancel.clone())
         {
             emit(Event::Review {
-                action: Code::Group,
+                action,
                 state: if review.expired() {
                     Code::Expired
                 } else {
@@ -92,8 +120,11 @@ impl Runtime {
             });
             return None;
         }
+        if visual {
+            self.visual_attempt = Some(self.state.generation());
+        }
         emit(Event::Review {
-            action: Code::Group,
+            action,
             state: Code::Approved,
         });
         Some(Approved { review, cancel })
@@ -112,6 +143,7 @@ impl Approved {
         let result = self.review.run(&self.cancel, focused, progress);
         let (attempts, state) = match result {
             Report::Verified { actions, .. } => (actions, Code::Verified),
+            Report::Click(_) => (1, Code::Unverified),
             Report::Stopped { actions } => (
                 actions,
                 if self.cancel.check().is_err() {
@@ -158,8 +190,12 @@ fn option<'a>(goal: &str, choices: &[&'a str]) -> Option<&'a str> {
     found.next().is_none().then_some(first)
 }
 
+enum Ticket {
+    Native(Box<controls::Review>),
+    Visual(Box<PointerReview>),
+}
 struct Change {
-    ticket: controls::Review,
+    ticket: Ticket,
     value: Option<String>,
     description: String,
 }
@@ -170,6 +206,61 @@ pub struct Review {
     changes: Vec<Change>,
 }
 impl Task {
+    pub fn visual(&self) -> bool {
+        matches!(self.changes.as_slice(), [(_, Proposal::Press)])
+    }
+    /// Called only after the user asks for a separate local region scan.
+    pub fn review_click(
+        &self,
+        cancel: &Cancellation,
+        focused: impl Fn() -> bool,
+        hud: LogicalRect,
+    ) -> Result<Review, &'static str> {
+        if !self.visual() {
+            return Err("Not a visual suggestion.");
+        }
+        let start = Instant::now();
+        let guard = || cancel.check().is_ok() && focused() && cancel.check().is_ok();
+        if !guard() {
+            return Err("The foreground app changed before the scan.");
+        }
+        let win = &self.target.window;
+        emit(Event::Window {
+            xwayland: win.xwayland,
+            width: win.bounds.width.round() as u32,
+            height: win.bounds.height.round() as u32,
+            scale: self.target.monitor.scale,
+            pointer: true,
+        });
+        let snapshot = waypilot_grounding::inspect_region_ocr_cancellable(
+            win,
+            &self.target.monitor,
+            Some(hud),
+            cancel,
+        )
+        .map_err(|_| "Could not inspect the local region. No click sent.")?;
+        if !guard() {
+            return Err("The foreground app changed during the scan.");
+        }
+        self.resolve_scan(&snapshot, start)
+    }
+    fn resolve_scan(
+        &self,
+        snapshot: &waypilot_grounding::GroundingSnapshot,
+        started: Instant,
+    ) -> Result<Review, &'static str> {
+        let ticket = PointerReview::from_visual_hint(&self.target, snapshot, self.generation)?;
+        let change = Change {
+            ticket: Ticket::Visual(Box::new(ticket)),
+            value: None,
+            description: format!("Click “{}” once", self.target.label),
+        };
+        Ok(Review {
+            task: Box::new(self.clone()),
+            started,
+            changes: vec![change],
+        })
+    }
     pub fn target(&self) -> &LocalLookup {
         &self.target
     }
@@ -178,6 +269,9 @@ impl Task {
         cancel: &Cancellation,
         focused: impl Fn() -> bool,
     ) -> Result<Review, &'static str> {
+        if self.visual() {
+            return Err("A separate local region review is required.");
+        }
         let started = Instant::now();
         let mut changes = Vec::new();
         for (label, proposal) in &self.changes {
@@ -206,7 +300,7 @@ impl Task {
                 _ => return Err("This operation needs individual review."),
             };
             changes.push(Change {
-                ticket,
+                ticket: Ticket::Native(Box::new(ticket)),
                 value,
                 description,
             });
@@ -234,7 +328,10 @@ impl Review {
             label: c.description.clone(),
             kind: AnnotationKind::ActionPreview,
             confidence: 1.,
-            target_bounds: c.ticket.bounds(),
+            target_bounds: match &c.ticket {
+                Ticket::Native(t) => t.bounds(),
+                Ticket::Visual(t) => t.bounds(),
+            },
         })
     }
     fn run(
@@ -252,15 +349,29 @@ impl Review {
                 && start.elapsed() < Duration::from_secs(10)
                 && cancel.check().is_ok()
         };
+        if let [
+            Change {
+                ticket: Ticket::Visual(ticket),
+                description,
+                ..
+            },
+        ] = self.changes.as_slice()
+        {
+            if !guard() {
+                return Report::Stopped { actions: 0 };
+            }
+            progress(description);
+            return Report::Click(ticket.click_once(cancel));
+        }
         drive(
             self.changes.len(),
             guard,
             |i| {
                 let change = &self.changes[i];
-                match change
-                    .ticket
-                    .observe_change(change.value.as_deref(), cancel)
-                {
+                let Ticket::Native(ticket) = &change.ticket else {
+                    return Observation::Unknown;
+                };
+                match ticket.observe_change(change.value.as_deref(), cancel) {
                     Observation::Ready(fresh) => Observation::Ready((i, fresh)),
                     Observation::Satisfied => Observation::Satisfied,
                     Observation::Unknown => Observation::Unknown,
@@ -280,8 +391,15 @@ impl Review {
 
 #[derive(Debug, PartialEq)]
 pub enum Report {
-    Verified { changes: usize, actions: usize },
-    Stopped { actions: usize },
+    /// A label remaining visible or changing is not proof of objective completion.
+    Click(Result<Option<bool>, waypilot_hyprland::pointer::Error>),
+    Verified {
+        changes: usize,
+        actions: usize,
+    },
+    Stopped {
+        actions: usize,
+    },
 }
 
 // Recompute remaining work after every transition. A dependency can satisfy a

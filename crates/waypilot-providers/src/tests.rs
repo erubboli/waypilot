@@ -139,6 +139,10 @@ fn synthetic_window_to_grounded_guidance() {
 #[test]
 #[ignore = "requires GStreamer textoverlay, Liberation Sans and English Tesseract"]
 fn model_can_only_prefill_a_confident_marked_tab() {
+    let repeated = synthetic_mark("text=Preview                 Preview");
+    assert_eq!(repeated.elements().len(), 2);
+    let plan=Advice::parse(r#"{"summary":"Review","steps":[{"instruction":"Open preview","target_element_id":1,"control_intent":"press","confidence":0.99}]}"#).unwrap().resolve(&repeated,&Request::Codex(Default::default()));
+    assert!(!plan.steps[0].snapshot_target.as_ref().unwrap().pointer_hint);
     let marked = synthetic_mark("text=View");
     for (confidence, extra, allowed) in [
         (0.9, "", true),

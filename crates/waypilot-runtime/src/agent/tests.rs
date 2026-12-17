@@ -41,6 +41,113 @@ fn fixture(changes: &[(&str, Proposal)], goal: &str) -> (Runtime, DesktopContext
 }
 
 #[test]
+fn visual_press_requires_a_hint_and_fresh_local_evidence_before_approval() {
+    use waypilot_core::policy::UntrustedObservation;
+    use waypilot_grounding::{GroundedElement, GroundingSnapshot};
+    for xwayland in [true, false] {
+        let goal = "show me how the document will look";
+        let (mut rt, mut ctx) = fixture(&[("Preview", Proposal::Press)], goal);
+        ctx.active_window.as_mut().unwrap().xwayland = xwayland;
+        ctx.workspace_windows = vec![ctx.active_window.clone().unwrap()];
+        assert!(rt.suggested_task(&ctx, goal).is_none());
+        rt.state.active_plan.as_mut().unwrap().steps[0]
+            .snapshot_target
+            .as_mut()
+            .unwrap()
+            .pointer_hint = true;
+        let task = rt.suggested_task(&ctx, goal).unwrap();
+        assert!(task.visual());
+        assert!(task.review(&Cancellation::default(), || true).is_err());
+        let bounds = LogicalRect::new(400., 200., 45., 18.);
+        let mut snapshot = GroundingSnapshot {
+            window_app_id: task.target.window.app_id.clone(),
+            window_title: task.target.window.title.clone(),
+            buffer_size: (1600, 900),
+            elapsed_ms: 0,
+            cached_tiles: 0,
+            total_tiles: 1,
+            accessibility: None,
+            elements: vec![GroundedElement {
+                id: 42,
+                text: UntrustedObservation::new("Preview".to_string()),
+                overlay_bounds: bounds,
+                confidence: 0.96,
+                semantic: None,
+            }],
+        };
+        let review = task.resolve_scan(&snapshot, Instant::now()).unwrap();
+        assert_eq!(review.annotations().next().unwrap().target_bounds, bounds);
+        assert!(
+            rt.approve_task(&ctx, "edited", review, Cancellation::default())
+                .is_none()
+        );
+        snapshot.elements.push(snapshot.elements[0].clone());
+        assert!(task.resolve_scan(&snapshot, Instant::now()).is_err());
+        snapshot.elements.pop();
+        snapshot.elements[0].confidence = 0.84;
+        assert!(task.resolve_scan(&snapshot, Instant::now()).is_err());
+        snapshot.elements[0].confidence = 0.96;
+        let review = task.resolve_scan(&snapshot, Instant::now()).unwrap();
+        let grant = rt
+            .approve_task(&ctx, goal, review, Cancellation::default())
+            .unwrap();
+        rt.end_navigation();
+        assert_eq!(
+            grant.run(|| true, |_| panic!("cancelled")),
+            Report::Stopped { actions: 0 }
+        );
+        assert!(rt.suggested_task(&ctx, goal).is_none());
+    }
+}
+
+#[test]
+#[ignore = "requires a private 2560x1440 headless Wayland display with the blank document fixture"]
+fn visual_hint_to_real_window_scan_and_guarded_dispatch() {
+    assert_eq!(
+        std::env::var("XDG_RUNTIME_DIR").as_deref(),
+        Ok("/run/fixture")
+    );
+    assert_eq!(std::env::var("HOME").as_deref(), Ok("/home/fixture"));
+    assert!(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none());
+    let goal = "increase zoom to 150%";
+    let (mut rt, mut ctx) = fixture(&[("View", Proposal::Press)], goal);
+    let mark = rt.state.active_plan.as_mut().unwrap().steps[0]
+        .snapshot_target
+        .as_mut()
+        .unwrap();
+    mark.pointer_hint = true;
+    mark.proposal = None;
+    let w = ctx.active_window.as_mut().unwrap();
+    w.xwayland = true;
+    w.title = "test - WordCraft".into();
+    w.app_id = "ai.storyteller.wordcraft".into();
+    w.bounds = LogicalRect::new(0., 0., 2048., 1152.);
+    ctx.workspace_windows = vec![w.clone()];
+    let mon = &mut ctx.monitors[0];
+    mon.x = 0;
+    mon.y = 0;
+    mon.scale = 1.25;
+    mon.pixel_width = 2560;
+    mon.pixel_height = 1440;
+    mon.name = "HEADLESS-1".into();
+    ctx.focused_monitor = Some(mon.clone());
+    let task = rt.suggested_task(&ctx, goal).unwrap();
+    let token = Cancellation::default();
+    let review = task
+        .review_click(&token, || true, LogicalRect::new(680., 900., 640., 240.))
+        .unwrap();
+    assert!(review.annotations().next().unwrap().target_bounds.x > 300.);
+    let approved = rt.approve_task(&ctx, goal, review, token).unwrap();
+    assert_eq!(
+        approved.run(|| true, |_| {}),
+        Report::Click(Err(waypilot_hyprland::pointer::Error::Unavailable))
+    );
+    rt.end_navigation();
+    assert_eq!(rt.goal(), Some(goal));
+    assert!(rt.visual_attempted());
+}
+
+#[test]
 fn reject_partial_plans_changed_goals_and_mixed_authority() {
     let a = ("Show grid", Proposal::SetChecked(true));
     let b = ("Theme", Proposal::Select);

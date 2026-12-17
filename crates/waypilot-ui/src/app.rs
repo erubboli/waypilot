@@ -1054,14 +1054,14 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         let entry_ref = entry.clone();
         locate_btn.connect_clicked(move |_| {
             let text = entry_ref.text();
-            st.borrow_mut().submit_prompt(&text);
+            UiState::submit(&st, &text);
         });
     }
     {
         let st = Rc::clone(&state);
         entry.connect_activate(move |e| {
             let text = e.text();
-            st.borrow_mut().submit_prompt(&text);
+            UiState::submit(&st, &text);
         });
     }
     {

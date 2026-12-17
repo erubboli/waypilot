@@ -1,6 +1,7 @@
 //! Virtual input is a separate local region workflow. A portal, imported PNG,
 //! semantic proposal or model response is never authority to move the pointer.
 pub(super) mod ribbon;
+mod visual;
 use super::{Cancellation, Completion, LocalLookup, LocalRequest, Runtime, SessionPhase, controls};
 use std::time::Duration;
 use waypilot_core::diagnostics::{Code, Event, emit};

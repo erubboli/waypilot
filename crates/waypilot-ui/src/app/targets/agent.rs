@@ -24,6 +24,7 @@ struct Job {
     phase: Phase,
     cancel: Cancellation,
     events: Receiver<Event>,
+    watch_after: bool,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -34,9 +35,11 @@ impl Drop for Job {
 pub(super) struct Panel {
     prepare: gtk4::Button,
     approve: gtk4::Button,
+    watch: gtk4::CheckButton,
     stop: gtk4::Button,
     detail: gtk4::Label,
     job: Option<Job>,
+    offered: Option<Task>,
 }
 impl Panel {
     pub(super) fn new(parent: &gtk4::Box) -> Self {
@@ -56,13 +59,18 @@ impl Panel {
         }
         detail.set_visible(false);
         parent.append(&detail);
+        let watch = gtk4::CheckButton::new();
+        watch.set_visible(false);
+        parent.append(&watch);
         parent.append(&row);
         Self {
             prepare,
+            watch,
             approve,
             stop,
             detail,
             job: None,
+            offered: None,
         }
     }
     pub(super) fn cancel(&mut self) -> bool {
@@ -87,6 +95,7 @@ impl UiState {
         }
         self.session
             .suggested_task(&self.context, &self.entry.text())
+            .filter(|task| !task.visual() || self.pointer.is_some())
     }
     pub(in crate::app) fn render_agent(&mut self, cues: &mut Vec<Annotation>) {
         let task = self.task();
@@ -105,7 +114,11 @@ impl UiState {
                 || matches!(&j.phase,Phase::Awaiting(r) if r.expired())
         }) {
             emit(Trace::Review {
-                action: Code::Group,
+                action: if panel.job.as_ref().is_some_and(|j| j.task.visual()) {
+                    Code::Click
+                } else {
+                    Code::Group
+                },
                 state: Code::Interrupted,
             });
             panel.cancel();
@@ -114,15 +127,50 @@ impl UiState {
                 Some("Task expired or interrupted. Check the app before continuing.".into());
         }
         let busy = panel.busy();
-        panel.prepare.set_visible(task.is_some() && !busy);
-        if show_limit {
-            panel.detail.set_text(if self.context.active_window.as_ref().is_some_and(|w|w.xwayland){
-                "Guide only · grouped changes need a native Wayland app with accessible controls."
-            }else{
-                "No grouped action · requires 1–3 visible, supported checkbox or selection changes."
-            });
+        let visual = task.as_ref().is_some_and(Task::visual);
+        if task != panel.offered {
+            panel.prepare.set_visible(false);
+            panel.offered = task;
         }
-        panel.detail.set_visible(busy || show_limit);
+        panel.prepare.set_visible(panel.offered.is_some() && !busy);
+        let offer_watch = visual
+            && matches!(
+                panel.job.as_ref().map(|j| &j.phase),
+                Some(Phase::Awaiting(_))
+            );
+        panel.watch.set_visible(offer_watch);
+        if !offer_watch {
+            panel.watch.set_active(false);
+        }
+        panel.watch.set_label(Some(if self.codex {
+            "After click, preview the next changed shared frame for ChatGPT"
+        } else {
+            "After click, ask local Ollama once on the next changed shared frame"
+        }));
+        panel.prepare.set_label(if visual {
+            "Do it for me · scan local region"
+        } else {
+            "Do it for me · review changes"
+        });
+        panel.approve.set_label(if visual {
+            "Approve one click"
+        } else {
+            "Approve listed changes once"
+        });
+        if show_limit {
+            panel.detail.set_text(if self.session.visual_attempted() {
+                "Click approval used. Continue for a fresh observation."
+            } else {
+                "Guidance only · no eligible marked click or native changes in this view."
+            });
+        } else if !busy && let Some(task) = panel.offered.as_ref().filter(|t| t.visual()) {
+            let target = task.target();
+            panel.detail.set_text(&format!(
+                "Find “{}” in the foreground: {} · {}\nSeparate local capture includes overlaps. Not sent to the model. No click until approval.",
+                target.label,target.window.app_id,target.window.title
+            ));
+        }
+        panel.detail.set_visible(busy || show_limit || visual);
         panel.stop.set_visible(busy);
         panel.stop.set_label(if panel.running() {
             "Stop task"
@@ -154,11 +202,17 @@ impl UiState {
         if matches!(&job.phase,Phase::Awaiting(r) if !r.expired()) {
             return;
         }
+        let action = if job.task.visual() {
+            Code::Click
+        } else {
+            Code::Group
+        };
+        let mut watch_after = false;
         let result = match job.events.try_recv() {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 emit(Trace::Review {
-                    action: Code::Group,
+                    action,
                     state: if matches!(job.phase, Phase::Awaiting(_)) {
                         Code::Expired
                     } else {
@@ -172,13 +226,18 @@ impl UiState {
                 if !self.overlay.pin_to_monitor(&target.monitor.name) {
                     Some("Cannot place the action preview. No changes made.".into())
                 } else {
+                    if job.task.visual()
+                        && let Some(cue) = review.annotations().next()
+                    {
+                        self.dock.avoid_control(&target.monitor, cue.target_bounds);
+                    }
                     let list = review.descriptions().collect::<Vec<_>>().join("\n");
                     panel.detail.set_text(&format!(
                         "Focused app (not verified as the share): {} · {}\n{list}\nOnly these changes · 10 seconds maximum · Esc stops",
                         target.window.app_id,target.window.title
                     ));
                     emit(Trace::Review {
-                        action: Code::Group,
+                        action,
                         state: Code::Prepared,
                     });
                     job.phase = Phase::Awaiting(review);
@@ -187,7 +246,7 @@ impl UiState {
             }
             Ok(Event::Prepared(Err(reason))) => {
                 emit(Trace::Review {
-                    action: Code::Group,
+                    action,
                     state: Code::Blocked,
                 });
                 Some(reason.into())
@@ -198,6 +257,22 @@ impl UiState {
                     .set_text(&format!("{change} · checking result · Esc stops"));
                 None
             }
+            Ok(Event::Finished(Report::Click(Ok(Some(_))))) if job.watch_after => {
+                watch_after = true;
+                Some("Click sent. Checking the shared view for changes…".into())
+            }
+            Ok(Event::Finished(Report::Click(result))) => Some(match result {
+                Ok(Some(true)) => {
+                    "Click sent once. The label is still visible. Continue to check the result."
+                        .into()
+                }
+                Ok(Some(false)) => {
+                    "Click sent once. The label changed or moved. Continue to check the result."
+                        .into()
+                }
+                Ok(None) => "Click sent once. Result unconfirmed. Check the app; no retry.".into(),
+                Err(error) => format!("Stopped: {error}"),
+            }),
             Ok(Event::Finished(Report::Verified { changes, actions })) => Some(format!(
                 "Verified {changes} requested settings after {actions} actions. Use Continue for a fresh view."
             )),
@@ -209,6 +284,20 @@ impl UiState {
             panel.cancel();
             self.session.end_navigation();
             self.status_notice = Some(message);
+            if watch_after {
+                self.check_shield();
+                if !self.context_stale
+                    && self.session.goal() == Some(self.entry.text().as_str())
+                    && let Share::Active(_, stream) = &self.share
+                    && let Ok(sample) = stream.snapshot()
+                {
+                    self.session.watch_once(sample);
+                }
+                if !self.session.watching() {
+                    self.status_notice =
+                        Some("Click sent. No follow-up started. Check the app.".into());
+                }
+            }
         }
         self.sync_widgets();
     }
@@ -220,8 +309,11 @@ impl UiState {
             let mut s = st.borrow_mut();
             s.check_shield();
             let Some(task) = s.task() else { return };
-            if s.targets.agent.busy() {
+            if s.targets.agent.busy() || s.targets.agent.offered.as_ref() != Some(&task) {
                 return;
+            }
+            if task.visual() {
+                s.dock.clear_top();
             }
             let cancel = Cancellation::default();
             let (tx, events) = mpsc::channel();
@@ -233,16 +325,41 @@ impl UiState {
             ));
             s.targets.agent.job = Some(Job {
                 phase: Phase::Checking,
+                watch_after: false,
                 task: task.clone(),
                 events,
                 cancel: cancel.clone(),
             });
             s.sync_widgets();
-            gio::spawn_blocking(move || {
-                let result = focus_guard(task.target())
-                    .ok_or("Cannot verify the foreground window")
-                    .and_then(|guard| task.review(&cancel, guard));
-                let _ = tx.send(Event::Prepared(result));
+            let weak = weak.clone();
+            gtk4::glib::spawn_future_local(async move {
+                let hud = if task.visual() {
+                    gtk4::glib::timeout_future(std::time::Duration::from_millis(180)).await;
+                    let Some(st) = weak.upgrade() else { return };
+                    let s = st.borrow();
+                    if s.task().as_ref() != Some(&task) || cancel.check().is_err() {
+                        return;
+                    }
+                    s.dock.exclusion(task.target().monitor.logical_bounds())
+                } else {
+                    None
+                };
+                gio::spawn_blocking(move || {
+                    let result = focus_guard(task.target())
+                        .ok_or("Cannot verify the foreground window")
+                        .and_then(|guard| {
+                            if task.visual() {
+                                task.review_click(
+                                    &cancel,
+                                    guard,
+                                    hud.ok_or("Cannot exclude the HUD from the local scan.")?,
+                                )
+                            } else {
+                                task.review(&cancel, guard)
+                            }
+                        });
+                    let _ = tx.send(Event::Prepared(result));
+                });
             });
         });
         let weak = Rc::downgrade(state);
@@ -257,6 +374,7 @@ impl UiState {
             let mut s = st.borrow_mut();
             s.check_shield();
             let current = s.task();
+            let watch = s.targets.agent.watch.is_active();
             let Some(job) = s.targets.agent.job.as_mut() else {
                 return;
             };
@@ -268,6 +386,7 @@ impl UiState {
             };
             let (tx, events) = mpsc::channel();
             job.events = events;
+            job.watch_after = watch && job.task.visual();
             let task = job.task.clone();
             let cancel = job.cancel.clone();
             let ctx = s.context.clone();
