@@ -55,6 +55,13 @@ impl Panel {
             text,
         }
     }
+    fn prioritize_run(&self, ready: bool, more: bool) {
+        self.proceed
+            .set_label(if ready { "Ask again" } else { "Continue" });
+        if ready {
+            self.proceed.set_visible(more);
+        }
+    }
     fn update_controls(&self, active: bool, phase: SessionPhase, enabled: bool, watching: bool) {
         self.row.set_visible(active);
         for button in [&self.proceed, &self.stuck, &self.watch] {
@@ -81,6 +88,7 @@ impl UiState {
             self.session.watching(),
         );
         let busy = self.targets.busy();
+        ui.prioritize_run(self.run_available(), self.layout.more.is_active());
         ui.row
             .set_visible(active && !busy && self.session.state().phase == SessionPhase::Guiding);
         ui.watch
@@ -216,6 +224,7 @@ impl UiState {
                 && let Ok(s) = st.try_borrow()
             {
                 s.render_walkthrough();
+                s.render_layout();
             }
         });
     }
@@ -231,6 +240,13 @@ fn walkthrough_controls_respect_editing_and_pending_requests() {
     let panel = Panel::new(&drawer, &body);
     panel.update_controls(true, SessionPhase::Guiding, true, false);
     assert!(panel.proceed.is_visible() && panel.stuck.is_sensitive());
+    panel.prioritize_run(true, false);
+    assert!(!panel.proceed.is_visible());
+    panel.prioritize_run(true, true);
+    assert!(panel.proceed.is_visible());
+    assert_eq!(panel.proceed.label().as_deref(), Some("Ask again"));
+    panel.prioritize_run(false, false);
+    assert_eq!(panel.proceed.label().as_deref(), Some("Continue"));
     panel.update_controls(true, SessionPhase::Guiding, false, false);
     assert!(!panel.proceed.is_sensitive() && !panel.watch.is_sensitive());
     panel.update_controls(true, SessionPhase::Guiding, true, true);

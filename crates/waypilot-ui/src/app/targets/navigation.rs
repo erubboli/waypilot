@@ -210,22 +210,49 @@ fn execute(
     }
 }
 
+use waypilot_core::diagnostics::{Code, Event, emit};
+
 pub(super) fn focus_guard(target: &LocalLookup) -> Option<impl Fn() -> bool + '_> {
-    let (socket, _) = resolve_hyprland_sockets().ok()?;
+    let check = checked_focus(target)
+        .inspect_err(|reason| emit(Event::Blocker { reason: *reason }))
+        .ok()?;
+    Some(move || {
+        check()
+            .inspect_err(|reason| emit(Event::Blocker { reason: *reason }))
+            .is_ok()
+    })
+}
+
+pub(super) fn checked_focus(
+    target: &LocalLookup,
+) -> Result<impl Fn() -> Result<(), Code> + '_, Code> {
+    let (socket, _) = resolve_hyprland_sockets().map_err(|_| Code::Unavailable)?;
     let cursor_socket = socket.clone();
     let cursor = move || {
         serde_json::from_str::<Point>(&send_socket_request(&cursor_socket, "j/cursorpos").ok()?)
             .ok()
     };
-    let origin = cursor()?;
-    Some(move || {
-        query_live_desktop_context().is_ok_and(|ctx| target.still_focused(&ctx))
-            && cursor().is_some_and(|p| p.near(&origin))
-            && send_socket_request(&socket, "j/activewindow")
-                .ok()
-                .and_then(|json| parse_active_window_json(&json).ok().flatten())
-                .as_ref()
-                == Some(&target.window)
+    let origin = cursor().ok_or(Code::CursorUnavailable)?;
+    Ok(move || {
+        let ctx = query_live_desktop_context().map_err(|_| Code::Unavailable)?;
+        if ctx.active_window.as_ref() != Some(&target.window) {
+            return Err(Code::Focus);
+        }
+        if !target.still_focused(&ctx) {
+            return Err(Code::Identity);
+        }
+        if !cursor().ok_or(Code::CursorUnavailable)?.near(&origin) {
+            return Err(Code::Cursor);
+        }
+        let raw = send_socket_request(&socket, "j/activewindow").map_err(|_| Code::Unavailable)?;
+        if parse_active_window_json(&raw)
+            .map_err(|_| Code::Unavailable)?
+            .as_ref()
+            != Some(&target.window)
+        {
+            return Err(Code::Focus);
+        }
+        Ok(())
     })
 }
 

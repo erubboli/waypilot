@@ -104,9 +104,13 @@ impl UiState {
             .suggested_task(&self.context, &self.entry.text())
             .filter(|task| !task.visual() || self.pointer.is_some())
     }
+    pub(in crate::app) fn run_available(&self) -> bool {
+        !self.targets.busy() && self.task().is_some_and(|t| t.visual())
+    }
     pub(in crate::app) fn render_agent(&mut self, cues: &mut Vec<Annotation>) {
         self.render_permission();
         let task = self.task();
+        let revoked = self.permission_notice();
         let show_limit = self.actions_requested()
             && task.is_none()
             && !self.targets.find.is_visible()
@@ -173,6 +177,12 @@ impl UiState {
             } else {
                 "No action ran"
             });
+            if let Some(reason) = revoked
+                && !attempted
+            {
+                self.guidance_summary
+                    .set_text(&format!("No click sent. {reason}"));
+            }
             self.step_detail_label
                 .set_text(self.status_notice.as_deref().unwrap_or(if attempted {
                     "Check the app before continuing."
@@ -191,9 +201,16 @@ impl UiState {
             panel.detail.set_text(explanation);
         } else if !busy && let Some(task) = panel.offered.as_ref().filter(|t| t.visual()) {
             let target = task.target();
-            self.phase_chip.set_text("READY TO RUN");
-            self.guidance_summary
-                .set_text(&format!("Click “{}” once", target.label));
+            if let Some(reason) = revoked {
+                self.phase_chip.set_text("CLICK CANCELLED");
+                self.guidance_summary.set_text(&format!(
+                    "{reason} Nothing clicked. Choose Run to approve one click now."
+                ));
+            } else {
+                self.phase_chip.set_text("READY TO RUN");
+                self.guidance_summary
+                    .set_text(&format!("Click “{}” once", target.label));
+            }
             self.step_detail_label.set_text(&format!(
                 "Foreground: {} · {}",
                 target.window.app_id, target.window.title

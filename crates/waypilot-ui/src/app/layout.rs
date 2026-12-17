@@ -118,7 +118,10 @@ impl UiState {
             self.share.running() || (!model && !self.pointer_enabled() && !self.force_demo),
         );
         self.locate_btn.set_visible(
-            !pending && !busy && !matches!(self.share, Share::Selecting(_) | Share::Closing),
+            !pending
+                && !busy
+                && (!self.run_available() || more)
+                && !matches!(self.share, Share::Selecting(_) | Share::Closing),
         );
         self.entry
             .set_editable(!busy && !pending && !self.session.watching());
