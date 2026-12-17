@@ -200,31 +200,36 @@ fn execute(
     value: Option<String>,
     cancel: Cancellation,
 ) -> controls::Outcome {
-    let Ok((socket, _)) = resolve_hyprland_sockets() else {
+    let Some(guard) = focus_guard(&target) else {
         return controls::Outcome::Stopped;
-    };
-    let cursor =
-        || serde_json::from_str::<Point>(&send_socket_request(&socket, "j/cursorpos").ok()?).ok();
-    let Some(origin) = cursor() else {
-        return controls::Outcome::Stopped;
-    };
-    let guard = || {
-        let current = query_live_desktop_context()
-            .ok()
-            .and_then(|ctx| LocalLookup::new(&ctx, &target.label));
-        current.as_ref() == Some(&target)
-            && cursor().is_some_and(|p| p.near(&origin))
-            && send_socket_request(&socket, "j/activewindow")
-                .ok()
-                .and_then(|json| parse_active_window_json(&json).ok().flatten())
-                .as_ref()
-                == Some(&target.window)
     };
     match value {
         Some(choice) if !review.options().is_empty() => review.choose(&choice, &cancel, guard),
         Some(text) => review.insert(&text, &cancel, guard),
         None => review.execute(&cancel, guard),
     }
+}
+
+pub(super) fn focus_guard(target: &LocalLookup) -> Option<impl Fn() -> bool + '_> {
+    let (socket, _) = resolve_hyprland_sockets().ok()?;
+    let cursor_socket = socket.clone();
+    let cursor = move || {
+        serde_json::from_str::<Point>(&send_socket_request(&cursor_socket, "j/cursorpos").ok()?)
+            .ok()
+    };
+    let origin = cursor()?;
+    Some(move || {
+        let current = query_live_desktop_context()
+            .ok()
+            .and_then(|ctx| LocalLookup::new(&ctx, &target.label));
+        current.as_ref() == Some(target)
+            && cursor().is_some_and(|p| p.near(&origin))
+            && send_socket_request(&socket, "j/activewindow")
+                .ok()
+                .and_then(|json| parse_active_window_json(&json).ok().flatten())
+                .as_ref()
+                == Some(&target.window)
+    })
 }
 
 impl UiState {
@@ -247,6 +252,13 @@ impl UiState {
             .and_then(|target| target.proposal.clone())
     }
     pub(in crate::app) fn cancel_navigation(&mut self) {
+        let running = self.targets.agent.running();
+        if self.targets.agent.cancel() {
+            self.session.end_navigation();
+            self.status_notice = running
+                .then(|| "Task interrupted. Check the application before continuing.".into());
+            self.sync_widgets();
+        }
         if self
             .targets
             .search

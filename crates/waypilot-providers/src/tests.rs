@@ -167,6 +167,39 @@ fn model_can_only_prefill_a_confident_marked_tab() {
         }
     }
 }
+#[test]
+#[ignore = "requires GStreamer textoverlay, Liberation Sans and English Tesseract"]
+fn visual_plan_resolves_typed_changes_without_portal_coordinates() {
+    let marked = synthetic_mark("text=Word wrap                      Theme");
+    let id = |label: &str| {
+        marked
+            .elements()
+            .iter()
+            .find(|m| m.label.as_untrusted() == label)
+            .unwrap()
+            .id
+    };
+    let response = serde_json::json!({"summary":"Adjust display", "steps":[
+        {"instruction":"Enable wrapping", "target_element_id":id("Word wrap"),"control_intent":"check","confidence":0.9},
+        {"instruction":"Switch theme", "target_element_id":id("Theme"),"control_intent":"select","confidence":0.95}
+    ]});
+    for provider in [
+        Request::Ollama("vision".into()),
+        Request::Codex(Default::default()),
+    ] {
+        let plan = Advice::parse(&response.to_string())
+            .unwrap()
+            .resolve(&marked, &provider);
+        assert_eq!(
+            plan.steps
+                .iter()
+                .map(|s| s.snapshot_target.as_ref().unwrap().proposal.clone())
+                .collect::<Vec<_>>(),
+            [Some(Proposal::SetChecked(true)), Some(Proposal::Select)]
+        );
+        assert!(plan.steps.iter().all(|s| s.annotations.is_empty()));
+    }
+}
 fn synthetic_mark(text: &str) -> MarkedFrame {
     let video = std::process::Command::new("gst-launch-1.0")
         .args([

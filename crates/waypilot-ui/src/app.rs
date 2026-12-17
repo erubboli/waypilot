@@ -655,6 +655,7 @@ impl UiState {
         if let Some(cue) = self.render_targets() {
             active_anns.push(cue);
         }
+        self.render_agent(&mut active_anns);
         self.render_pointer(&mut active_anns);
         self.render_task_status();
         self.overlay.set_annotations(active_anns);
@@ -1210,6 +1211,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         let st = Rc::clone(&state);
         glib::timeout_add_local(Duration::from_millis(25), move || {
             let mut s = st.borrow_mut();
+            s.poll_agent();
             s.poll_automation();
             s.poll_change();
             if let Some(png) = s.session.take_preview() {

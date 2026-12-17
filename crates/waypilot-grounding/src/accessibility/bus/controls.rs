@@ -336,7 +336,80 @@ pub fn review(
     })
 }
 
+/// Re-observe a reviewed display control, keeping its original bus, peer,
+/// object identity, geometry and complete option list pinned.
+pub enum Observation<T> {
+    Ready(T),
+    Satisfied,
+    Unknown,
+}
+
 impl Review {
+    pub fn observe_change(
+        &self,
+        value: Option<&str>,
+        cancel: &Cancellation,
+    ) -> Observation<Box<Review>> {
+        let Ticket::Single(s) = &self.0 else {
+            return Observation::Unknown;
+        };
+        if !matches!(
+            (&s.proposal, value),
+            (Proposal::SetChecked(_), None) | (Proposal::Select, Some(_))
+        ) || value.is_some_and(|v| !self.options().contains(&v))
+            || cancel.check().is_err()
+            || s.created.elapsed() >= Duration::from_secs(20)
+        {
+            return Observation::Unknown;
+        }
+        let probe = async {
+            let read = |p| review_on(&s.bus, &s.win, &s.mon, &s.label, p);
+            if let Some(fresh) = read(&s.proposal).await {
+                let Ticket::Single(now) = &fresh.0 else {
+                    return Observation::Unknown;
+                };
+                if now.verified == s.verified {
+                    return Observation::Ready(Box::new(fresh));
+                }
+                if let (
+                    Some(want),
+                    Some(Choice::List { items, .. }),
+                    Some(Choice::List { items: current, .. }),
+                ) = (
+                    value,
+                    s.verified.choice.as_ref(),
+                    now.verified.choice.as_ref(),
+                ) && s.proposal == Proposal::Select
+                    && items == current
+                    && fresh.current_choice() == Some(want)
+                    && now.verified.node == s.verified.node
+                    && now.verified.root == s.verified.root
+                    && now.verified.bounds == s.verified.bounds
+                    && now.verified.role == s.verified.role
+                {
+                    return Observation::Satisfied;
+                }
+            } else if let Proposal::SetChecked(want) = s.proposal
+                && let Some(Review(Ticket::Single(now))) = read(&Proposal::SetChecked(!want)).await
+                && now.verified == s.verified
+            {
+                // A ticket for the opposite transition proves the current state.
+                return Observation::Satisfied;
+            }
+            Observation::Unknown
+        };
+        async_io::block_on(async {
+            match futures_util::future::select(
+                std::pin::pin!(probe),
+                async_io::Timer::after(Duration::from_secs(2)),
+            )
+            .await
+            {
+                futures_util::future::Either::Left((result, _)) if cancel.check().is_ok() => result,
+                _ => Observation::Unknown,
+            }
+        })
+    }
     pub fn bounds(&self) -> LogicalRect {
         match &self.0 {
             Ticket::Menu(m) => m.bounds(),
