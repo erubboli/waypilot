@@ -100,7 +100,7 @@ target/debug/waypilot providers test gemma3:4b
 target/debug/waypilot gui --ollama gemma3:4b
 ```
 
-`providers test` checks model metadata, not inference. Choose **Share window**, select one non-sensitive application, then ask a question such as “How can I save a copy?” with **Ask Ollama** or Enter. **Scan UI** still uses OCR only. Outside active portal sharing the prompt is **Locate** and doesn't call Ollama. Demo and automatic startup scans cannot be combined with `--ollama`.
+`providers test` checks model metadata, not inference. Choose **Share window**, select one non-sensitive application, then ask a question such as “How can I save a copy?” with **Ask Ollama** or Enter. **Scan UI** still uses OCR only. Before sharing, **Share for AI** opens the window picker without calling Ollama. Submit the goal again once sharing is active. Demo and automatic startup scans cannot be combined with `--ollama`.
 
 Each question sends one marked PNG (up to 1568 pixels on its longest side), a table of up to 128 OCR labels and the question to `127.0.0.1:11434`. HTTP proxies, redirects and models identified as remote are disabled. Use a server you control: the client cannot verify what another process does with its inputs. Model output alone cannot operate the desktop. Press `Esc` to cancel and stop sharing.
 
@@ -140,6 +140,16 @@ Both modes stop after three rechecks, five minutes, a 60-second watch timeout or
 Click **Tuck** (`Ctrl+M`) to shrink the HUD to a strip in the opposite right corner. Click **Restore** to return to the same step and position. Sharing stays active and **ESC** remains available. Neither action takes a new screenshot or sends another request.
 
 On Wayland layer-shell, **Move** (`Ctrl+Shift+M`) cycles between top center, bottom center, top right and bottom right. While tucked it switches between the two right corners. The shortcuts work when Waypilot has keyboard focus.
+
+## Do it for me: review a visual click
+
+With `gui --provider codex` or `gui --ollama MODEL`, stay in **Manual** guidance. Type your goal and press **Share for AI** to choose a non-sensitive app. The question stays in the entry. Press **Preview** and approve the marked snapshot for ChatGPT, or **Ask Ollama** for local inference. Do not switch to **Local pointer · no AI** for a model-assisted task.
+
+If the model suggests a single supported press on a unique, high-confidence mark, Waypilot offers **Do it for me · scan local region** on supported compositors. Check the foreground app named above that button. It can differ from the shared window. Clicking this button authorizes a separate local `grim` scan that can include overlapping windows. It does not send those pixels to the model or click anything. Only the suggested label crosses over, never portal coordinates.
+
+When fresh OCR independently identifies one eligible control, check the amber target and choose **Approve one click** or **Guide me instead**. The click uses the guarded virtual pointer on one unrotated output, including XWayland. A missing, ambiguous or unsupported target stays guidance-only. One observation can authorize at most one visual click. An unchanged label is not proof of success.
+
+Choose **Continue** to reassess the new shared view with the same goal. Alternatively, before approval, opt in to watch once after the click. A settled change prepares another ChatGPT preview (not an upload) or asks local Ollama once. Neither choice approves another click. Unconfirmed delivery never triggers an automatic retry.
 
 ## Do it for me: review a group of display changes
 
@@ -214,7 +224,7 @@ Waypilot checks the focused window, output, cursor, clients, layers and fresh OC
 
 On Omarchy, the bar and notification deck can occupy large transparent surfaces. Waypilot checks the shell process against the layer owner and reads bar geometry and notification state from the local shell socket. A covered target, active notification over the task area, bar drag or unverifiable shell response stops the task. Wait for the area to clear and locate the control again.
 
-**Switch without restarting.** `--virtual-pointer` starts locally and remains incompatible with demo, startup scans and provider flags. On a supported compositor, use **Back to guidance** to leave pointer mode. Select ChatGPT before sharing or start with `gui --provider codex`. In Manual mode ask “Open View in Wordcraft and zoom to 150%”. For a typed zoom goal, **Stop sharing · keep 150% zoom request** keeps the percentage you chose, not a number from the model. For other suggestions, **Stop sharing · copy “View” to Locate** transfers only a high-confidence marked control label to the local input field. This does not use the clipboard, capture a region or move the pointer. Once the share closes, choose **Local pointer**, check the focused window and press Enter. If no suggestion appears, stop sharing and enter the label yourself. No portal coordinates, model-supplied action sequence or loaded screenshot can authorize input.
+**Switch without restarting.** `--virtual-pointer` starts locally and remains incompatible with demo, startup scans and provider flags. If a provider is selected, **Use AI · share window** keeps your question and opens the picker. Otherwise use **Back to guidance** and select ChatGPT before sharing. A model suggestion never authorizes input by itself.
 
 ### Wordcraft: open View and zoom to 150%
 

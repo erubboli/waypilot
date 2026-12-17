@@ -219,10 +219,7 @@ pub(super) fn focus_guard(target: &LocalLookup) -> Option<impl Fn() -> bool + '_
     };
     let origin = cursor()?;
     Some(move || {
-        let current = query_live_desktop_context()
-            .ok()
-            .and_then(|ctx| LocalLookup::new(&ctx, &target.label));
-        current.as_ref() == Some(target)
+        query_live_desktop_context().is_ok_and(|ctx| target.still_focused(&ctx))
             && cursor().is_some_and(|p| p.near(&origin))
             && send_socket_request(&socket, "j/activewindow")
                 .ok()

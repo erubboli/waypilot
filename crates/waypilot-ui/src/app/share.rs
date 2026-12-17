@@ -102,7 +102,9 @@ impl UiState {
             self.cloud_preview
                 .set_paintable(None::<&gtk4::gdk::Texture>);
         }
-        self.locate_btn.set_label(if active && self.codex {
+        self.locate_btn.set_label(if self.needs_ai_share() {
+            "Share for AI ↵"
+        } else if active && self.codex {
             "Preview ↵"
         } else if ask {
             "Ask Ollama ↵"
@@ -111,13 +113,16 @@ impl UiState {
         } else {
             "Locate ↵"
         });
-        self.entry.set_placeholder_text(Some(if ask {
-            "Ask about the shared window…"
-        } else if self.pointer_enabled() {
-            "Try “increase zoom to 150%” or a visible label…"
-        } else {
-            "Locate button, menu, or text on screen…"
-        }));
+        self.entry
+            .set_placeholder_text(Some(if self.needs_ai_share() {
+                "Describe your goal, then share the app…"
+            } else if ask {
+                "Ask about the shared window…"
+            } else if self.pointer_enabled() {
+                "Try “increase zoom to 150%” or a visible label…"
+            } else {
+                "Locate button, menu, or text on screen…"
+            }));
         self.share_btn.set_label(label);
         self.share_btn.set_sensitive(enabled);
         if matches!(self.share, Share::Active(..)) {
@@ -127,7 +132,24 @@ impl UiState {
         }
     }
 
-    pub(super) fn submit_prompt(&mut self, query: &str) {
+    fn needs_ai_share(&self) -> bool {
+        (self.codex || self.ollama_model.is_some())
+            && !self.pointer_enabled()
+            && !self.force_demo
+            && self.session.state().loaded_screenshot_path.is_none()
+            && !self.share.running()
+    }
+    pub(super) fn submit(state: &Rc<RefCell<Self>>, query: &str) {
+        if state.borrow().needs_ai_share() {
+            Self::toggle_share(state);
+            return;
+        }
+        state.borrow_mut().submit_prompt(query);
+    }
+    fn submit_prompt(&mut self, query: &str) {
+        if matches!(self.share, Share::Selecting(_) | Share::Closing) {
+            return;
+        }
         if !self.codex
             && self.ollama_model.is_none()
             && matches!(self.share, Share::Active(..))

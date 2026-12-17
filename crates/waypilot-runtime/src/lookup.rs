@@ -60,6 +60,10 @@ impl LocalLookup {
         })
     }
 
+    pub fn still_focused(&self, context: &DesktopContext) -> bool {
+        Self::for_pointer(context, &self.label).as_ref() == Some(self)
+    }
+
     pub fn search(&self, cancel: &Cancellation) -> Option<Annotation> {
         if self.window.xwayland {
             return None;

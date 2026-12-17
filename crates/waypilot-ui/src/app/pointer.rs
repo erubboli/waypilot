@@ -113,11 +113,10 @@ impl Panel {
             }
         } else if self.enabled {
             self.switch.set_label("Back to guidance");
-            self.note.set_text(
-                "Local pointer · regions include overlaps. Enter a task or a visible label.",
-            );
+            self.note
+                .set_text("Local OCR only · no AI. Regions include overlaps.");
         } else {
-            self.switch.set_label("Local pointer");
+            self.switch.set_label("Local pointer · no AI");
         }
     }
     fn clear(&mut self) {
@@ -193,6 +192,14 @@ impl UiState {
             return None;
         }
         let entry = self.entry.text();
+        // Keep actionable model turns in the walkthrough. Never replace a
+        // pending AI question with a local zoom command.
+        if self.session.visual_attempted()
+            || self.session.suggested_task(&self.context, &entry).is_some()
+            || (self.session.goal().is_none() && (self.codex || self.ollama_model.is_some()))
+        {
+            return None;
+        }
         // The percentage is always the user's, never a number inferred from
         // a model response or a shared screenshot.
         match LocalRequest::parse(entry.as_str()) {
@@ -267,6 +274,9 @@ impl UiState {
             self.ollama_model.is_none().then_some(self.codex),
             suggestion,
         );
+        if panel.enabled && (self.codex || self.ollama_model.is_some()) {
+            panel.switch.set_label("Use AI · share window");
+        }
         if !panel.enabled || !matches!(self.share, Share::Region) || self.context_stale {
             panel.clear();
             return;
@@ -371,8 +381,18 @@ impl UiState {
         panel.switch.connect_clicked(move |_| {
             if let Some(st) = weak.upgrade() {
                 let mut s = st.borrow_mut();
+                let share =
+                    s.pointer_enabled() && (s.codex || s.ollama_model.is_some()) && s.can_switch();
+                let prompt = s.entry.text();
                 s.change_pointer_mode();
+                if share && !s.pointer_enabled() {
+                    s.entry.set_text(&prompt);
+                }
                 s.sync_widgets();
+                drop(s);
+                if share {
+                    UiState::toggle_share(&st);
+                }
             }
         });
         for (button, gesture) in [

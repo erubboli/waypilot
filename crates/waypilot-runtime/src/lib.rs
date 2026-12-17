@@ -133,6 +133,7 @@ pub struct Runtime {
     watch: Option<watch::Watch>,
     automation: Option<Automation>,
     navigation: Option<Cancellation>,
+    visual_attempt: Option<u64>,
     baseline: Option<Arc<LumaGrid>>,
 }
 

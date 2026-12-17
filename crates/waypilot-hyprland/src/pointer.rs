@@ -25,7 +25,7 @@ pub enum Gesture {
     Up,
     Down,
 }
-#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     #[error("Virtual pointer unavailable or refused. No alternative input method was used.")]
     Unavailable,
