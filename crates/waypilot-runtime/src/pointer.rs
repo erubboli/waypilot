@@ -3,6 +3,7 @@
 pub(super) mod ribbon;
 use super::{Cancellation, Completion, LocalLookup, LocalRequest, Runtime, SessionPhase, controls};
 use std::time::Duration;
+use waypilot_core::diagnostics::{Code, Event, emit};
 use waypilot_core::{
     annotations::{Annotation, GuidancePlan, GuidanceStep},
     context::{DesktopContext, LogicalRect},
@@ -61,17 +62,19 @@ impl PointerReview {
         }
         self.ribbon?.start(self.zoom_target?)
     }
-    fn zoom_blocker(&self) -> Option<&'static str> {
+    fn zoom_blocker(&self) -> Option<(Code, &'static str)> {
         let goal = self.zoom_target?;
         let Some(proof) = self.ribbon else {
-            return Some(
+            return Some((
+                Code::UnverifiedControl,
                 "Could not verify View beside other ribbon tabs. Maximize Wordcraft and review again.",
-            );
+            ));
         };
         if proof.start(goal).is_none() {
             return Some(proof.zoom_blocker(goal));
         }
         narrow_ribbon(self.target.window.bounds.width, Some(proof))
+            .map(|reason| (Code::NarrowWindow, reason))
     }
     fn zoom(
         self,
@@ -99,6 +102,14 @@ impl PointerReview {
         let mut last_step = None;
         let done = ribbon::run(initial, goal, |before, step| {
             last_step = Some(step);
+            emit(Event::Action {
+                action: if step == ribbon::Step::View {
+                    Code::View
+                } else {
+                    Code::Increase
+                },
+                state: Code::Started,
+            });
             let bounds = before.bounds(step)?;
             let current = before.start(goal)?;
             let message = match step {
@@ -158,6 +169,14 @@ impl PointerReview {
             next
         });
         cancel.check()?;
+        emit(Event::Action {
+            action: Code::Zoom,
+            state: if done {
+                Code::Verified
+            } else {
+                Code::Unverified
+            },
+        });
         let summary = if done {
             format!("Wordcraft · verified {goal}% zoom after {sent} clicks")
         } else if let Some(err) = failure {
@@ -300,7 +319,11 @@ impl Runtime {
     }
     /// Explain a blocked Wordcraft task without issuing a ticket. Only a
     /// current local View lookup can surface this message, never a model turn.
-    pub fn zoom_blocker(&self, context: &DesktopContext, query: &str) -> Option<&'static str> {
+    pub fn zoom_blocker(
+        &self,
+        context: &DesktopContext,
+        query: &str,
+    ) -> Option<(Code, &'static str)> {
         let live = self.live_target.as_ref()?;
         let (window, _) = live.pointer_scope.as_ref()?;
         let plan = self.state.active_plan.as_ref()?;
@@ -313,26 +336,36 @@ impl Runtime {
             return None;
         }
         if context.monitors.len() != 1 {
-            return Some("Local pointer requires one active monitor.");
+            return Some((Code::Monitor, "Local pointer requires one active monitor."));
         }
         if context.active_window.as_ref() != Some(window) {
-            return Some("Focus the same Wordcraft window and locate View again.");
+            return Some((
+                Code::Focus,
+                "Focus the same Wordcraft window and locate View again.",
+            ));
         }
         if live.started.elapsed() > Duration::from_secs(30) {
-            return Some("The 30-second review expired. Locate View again.");
+            return Some((
+                Code::Expired,
+                "The 30-second review expired. Locate View again.",
+            ));
         }
         if live.ribbon.get().is_none()
             && let Some(hint) = narrow_ribbon(window.bounds.width, None)
         {
-            return Some(hint);
+            return Some((Code::NarrowWindow, hint));
         }
         if unique_bounds(plan, "View").is_none() {
-            return Some("Need one clear View label. Uncover the ribbon and locate View again.");
+            return Some((
+                Code::MissingTarget,
+                "Need one clear View label. Uncover the ribbon and locate View again.",
+            ));
         }
         let Some(review) = self.pointer_review(context, query) else {
-            return Some(
+            return Some((
+                Code::Identity,
                 "Cannot verify the focused Wordcraft window and monitor. Locate View again.",
-            );
+            ));
         };
         review.zoom_blocker()
     }
@@ -346,12 +379,25 @@ impl Runtime {
         query: &str,
         gesture: Gesture,
     ) -> Result<(), Error> {
+        let action = match gesture {
+            Gesture::Click => Code::Click,
+            Gesture::Up => Code::WheelUp,
+            Gesture::Down => Code::WheelDown,
+        };
         if review.task_only()
             || self.pointer_review(context, query).as_ref() != Some(&review)
             || (gesture == Gesture::Click && !review.can_click())
         {
+            emit(Event::Review {
+                action,
+                state: Code::Rejected,
+            });
             return Err(Error::Changed);
         }
+        emit(Event::Review {
+            action,
+            state: Code::Approved,
+        });
         self.start_pointer(move |cancel| review.perform(gesture, cancel))
     }
     pub fn approve_wordcraft_zoom(
@@ -363,8 +409,16 @@ impl Runtime {
         if review.zoom_start().is_none()
             || self.pointer_review(context, query).as_ref() != Some(&review)
         {
+            emit(Event::Review {
+                action: Code::Zoom,
+                state: Code::Rejected,
+            });
             return Err(Error::Changed);
         }
+        emit(Event::Review {
+            action: Code::Zoom,
+            state: Code::Approved,
+        });
         let (tx, rx) = std::sync::mpsc::sync_channel(6);
         self.start_pointer(move |cancel| review.zoom(cancel, tx))?;
         self.pending.as_mut().ok_or(Error::Changed)?.progress = Some(rx);

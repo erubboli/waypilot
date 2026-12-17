@@ -45,6 +45,9 @@ enum Commands {
     },
     /// Launch the floating GTK4 layer-shell command HUD and click-through reticle overlay.
     Gui {
+        /// Record bounded local metadata for this run. Replaces the previous debug session.
+        #[arg(long)]
+        debug: bool,
         /// Use synthetic offline desktop fixture instead of live Hyprland window capture.
         #[arg(long)]
         demo: bool,
@@ -60,6 +63,15 @@ enum Commands {
         /// Immediately scan the active window and display grounded reticles on startup.
         #[arg(long, alias = "scan")]
         show_demo_overlay: bool,
+    },
+    /// Show private diagnostic metadata from gui --debug as JSON lines.
+    Logs {
+        /// Keep following the current and subsequent debug sessions.
+        #[arg(long, conflicts_with = "last_session")]
+        follow: bool,
+        /// Print the latest debug session and exit (default).
+        #[arg(long)]
+        last_session: bool,
     },
     /// Probe Wayland, Hyprland IPC, XDG portals, PipeWire, AT-SPI2, OCR, and Omarchy integration.
     Doctor {
@@ -163,7 +175,19 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Commands::Logs { follow, .. }) => match waypilot_core::diagnostics::show(follow) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!(
+                    "Cannot read diagnostic session ({}). Start waypilot gui --debug first.",
+                    err.kind()
+                );
+                ExitCode::FAILURE
+            }
+        },
         Some(Commands::Gui {
+            debug,
             demo,
             provider,
             ollama,
@@ -174,6 +198,23 @@ fn main() -> ExitCode {
                 eprintln!("Virtual pointer is unavailable in demo mode.");
                 return ExitCode::from(2);
             }
+            let log = if debug {
+                match waypilot_core::diagnostics::start() {
+                    Ok(session) => {
+                        eprintln!("Local diagnostics enabled. Use waypilot logs --follow.");
+                        Some(session)
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "Cannot start private diagnostics ({}). Check permissions or close another debug instance.",
+                            err.kind()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                None
+            };
             let code = run_gui(GuiLaunchOptions {
                 force_demo: demo,
                 ollama_model: ollama,
@@ -181,6 +222,12 @@ fn main() -> ExitCode {
                 virtual_pointer,
                 auto_start_demo_overlay: show_demo_overlay,
             });
+            if let Some(log) = log
+                && log.finish().is_err()
+            {
+                eprintln!("Diagnostic log incomplete.");
+                return ExitCode::FAILURE;
+            }
             ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1))
         }
         Some(Commands::Doctor { json }) => {

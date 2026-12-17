@@ -1,6 +1,7 @@
 pub mod annotations;
 pub mod context;
 pub mod demo;
+pub mod diagnostics;
 pub mod policy;
 pub mod session;
 pub mod snapshot;

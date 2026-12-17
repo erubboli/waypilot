@@ -159,6 +159,7 @@ fn proposal(
     })
 }
 
+use waypilot_core::diagnostics::{Code, Event, emit};
 impl Advice {
     fn parse(text: &str) -> Result<Self, ProviderError> {
         let plan: Self = serde_json::from_str(text).map_err(|_| ProviderError::Invalid)?;
@@ -189,6 +190,9 @@ impl Advice {
                     step.fallback_box_1000,
                     step.confidence,
                 );
+                let action=match (&step.control_intent,&step.menu_path){
+                    (Some(ControlIntent::Check),_)=>Code::Check,(Some(ControlIntent::Uncheck),_)=>Code::Uncheck,(Some(ControlIntent::Select),_)=>Code::Select,(Some(ControlIntent::Press),_)=>Code::Press,(Some(ControlIntent::Fill),_)=>Code::Fill,(None,Some(_))=>Code::Menu,_=>Code::Guidance,
+                };
                 let rationale = if let Some(rect) = bounds {
                     let (x, y) = rect.center();
                     let source = if step.target_element_id.is_some() {
@@ -206,7 +210,7 @@ impl Advice {
                 };
                 // The portal node is not a compositor address. Never draw on the
                 // focused application using a different window's coordinates.
-                GuidanceStep {
+                let resolved=GuidanceStep {
                     index: index as u32 + 1,
                     instruction: step.instruction,
                     rationale,
@@ -230,7 +234,9 @@ impl Advice {
                         }
                         target
                     }),
-                }
+                };
+                emit(Event::Proposal{action,mark:step.target_element_id.filter(|id| frame.elements().iter().any(|e|e.id==*id)),confidence:step.confidence,eligible:resolved.snapshot_target.as_ref().is_some_and(|t|t.proposal.is_some()||t.pointer_hint)});
+                resolved
             })
             .collect();
         GuidancePlan {
@@ -294,6 +300,16 @@ pub fn guide(
         elements: frame.elements(),
     };
     // Partial JSON must never become visible guidance before validation.
+    let backend = match &provider {
+        Request::Codex(_) => Code::Codex,
+        Request::Ollama(_) => Code::Ollama,
+    };
+    let start = std::time::Instant::now();
+    emit(Event::Inference {
+        provider: backend,
+        state: Code::Started,
+        elapsed_ms: 0,
+    });
     let advice = match &provider {
         Request::Ollama(model) => run(cancel, Ollama::default().infer(model, input, &mut |_| {})),
         Request::Codex(consent) => run(
@@ -304,7 +320,32 @@ pub fn guide(
             }
             .infer("", input, &mut |_| {}),
         ),
-    }?;
+    };
+    use ProviderError as E;
+    let state = match &advice {
+        Ok(_) => Code::Ended,
+        Err(err) => match err {
+            E::NoCodex => Code::NoCodex,
+            E::Login => Code::Login,
+            E::Consent => Code::Consent,
+            E::Workspace => Code::Workspace,
+            E::CodexFailed => Code::CodexFailed,
+            E::Offline => Code::Offline,
+            E::Missing => Code::Missing,
+            E::NotLocal => Code::NotLocal,
+            E::NoVision => Code::NoVision,
+            E::Rejected => Code::Rejected,
+            E::Invalid => Code::Invalid,
+            E::Timeout => Code::Timeout,
+            E::Cancelled => Code::Cancelled,
+            E::Question => Code::Question,
+        },
+    };
+    emit(Event::Inference {
+        provider: backend,
+        state,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+    });
     cancel.check().map_err(|_| ProviderError::Cancelled)?;
-    Ok(advice.resolve(frame, &provider))
+    Ok(advice?.resolve(frame, &provider))
 }

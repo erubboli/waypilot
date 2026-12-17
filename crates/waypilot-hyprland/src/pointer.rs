@@ -381,6 +381,45 @@ pub fn dispatch(
     gesture: Gesture,
     cancel: &Cancellation,
     task: Option<TaskStep>,
+    verify: impl FnMut(Option<LogicalRect>, bool) -> Option<bool>,
+) -> Result<Option<bool>, Error> {
+    use waypilot_core::diagnostics::{Code, Event, emit};
+    let action = match gesture {
+        Gesture::Click => Code::Click,
+        Gesture::Up => Code::WheelUp,
+        Gesture::Down => Code::WheelDown,
+    };
+    emit(Event::Action {
+        action,
+        state: Code::Started,
+    });
+    let result = dispatch_checked(win, mon, rect, gesture, cancel, task, verify);
+    let state = match result {
+        Ok(Some(true)) => Code::Ended,
+        Ok(Some(false)) => Code::Changed,
+        Ok(None) => Code::Unverified,
+        Err(error) => match error {
+            Error::Unavailable => Code::Unavailable,
+            Error::Changed => Code::Changed,
+            Error::Covered => Code::Covered,
+            Error::Bar => Code::Bar,
+            Error::Notifications => Code::Notifications,
+            Error::Identity => Code::Identity,
+            Error::Focus => Code::Focus,
+            Error::Cursor => Code::Cursor,
+            Error::Unconfirmed => Code::Unconfirmed,
+        },
+    };
+    emit(Event::Action { action, state });
+    result
+}
+fn dispatch_checked(
+    win: &WindowInfo,
+    mon: &MonitorInfo,
+    rect: LogicalRect,
+    gesture: Gesture,
+    cancel: &Cancellation,
+    task: Option<TaskStep>,
     mut verify: impl FnMut(Option<LogicalRect>, bool) -> Option<bool>,
 ) -> Result<Option<bool>, Error> {
     let point = point(win, mon, rect).ok_or(Error::Changed)?;

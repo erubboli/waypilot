@@ -826,6 +826,13 @@ fn region_snapshot<B: CaptureBackend>(
         hud_exclusion,
     );
 
+    waypilot_core::diagnostics::emit(waypilot_core::diagnostics::Event::Observation {
+        width: w,
+        height: h,
+        elements: elements.len(),
+        cached: cached_tiles,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    });
     Ok(GroundingSnapshot {
         window_app_id: window.app_id.clone(),
         window_title: window.title.clone(),
@@ -869,6 +876,13 @@ fn shared_snapshot(
         None,
         None,
     );
+    waypilot_core::diagnostics::emit(waypilot_core::diagnostics::Event::Observation {
+        width: w,
+        height: h,
+        elements: elements.len(),
+        cached: cached_tiles,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    });
     Ok(GroundingSnapshot {
         window_app_id: "shared window".into(),
         window_title: String::new(),

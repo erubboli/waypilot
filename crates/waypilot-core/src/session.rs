@@ -92,6 +92,26 @@ impl SessionCoordinator {
         if self.events.len() == 200 {
             self.events.pop_front();
         }
+        use crate::diagnostics::{Code, Event, emit};
+        let phase = |p: &SessionPhase| match p {
+            SessionPhase::Idle => Code::Idle,
+            SessionPhase::Sharing => Code::Sharing,
+            SessionPhase::Thinking => Code::Thinking,
+            SessionPhase::Guiding => Code::Guiding,
+            SessionPhase::Paused => Code::Paused,
+            SessionPhase::ShieldPaused { .. } => Code::ShieldPaused,
+            SessionPhase::Stopped => Code::Stopped,
+        };
+        emit(Event::Transition {
+            generation: self.generation_counter,
+            from: phase(&self.phase),
+            to: phase(&next),
+            policy: policy.map(|p| match p {
+                PolicyDecision::Allowed => Code::Allowed,
+                PolicyDecision::Blocked => Code::Blocked,
+                PolicyDecision::Revoked => Code::Revoked,
+            }),
+        });
         self.events.push_back(SessionEvent {
             at: Instant::now(),
             generation: self.generation_counter,

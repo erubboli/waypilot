@@ -8,6 +8,9 @@ license.workspace = true
 name = "waypilot"
 path = "src/main.rs"
 
+[dev-dependencies]
+tempfile = "3"
+
 [dependencies]
 waypilot-providers = { path = "../waypilot-providers" }
 clap.workspace = true

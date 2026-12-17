@@ -86,6 +86,10 @@ pub(super) fn perform(
     pointer.motion_absolute(timestamp(), point.x, point.y, point.w, point.h);
     pointer.frame();
     connection.roundtrip().map_err(|_| Error::Unavailable)?;
+    use waypilot_core::diagnostics::{Code, Event, emit};
+    emit(Event::Pointer {
+        state: Code::MotionConfirmed,
+    });
     check(true)?;
     let time = timestamp();
     match gesture {
@@ -103,9 +107,15 @@ pub(super) fn perform(
         }
     }
     pointer.frame();
+    emit(Event::Pointer {
+        state: Code::GestureQueued,
+    });
     // Let the compositor process the entire gesture before removing the
     // virtual device. This is not confirmation of the application's response.
     connection.roundtrip().map_err(|_| Error::Unconfirmed)?;
+    emit(Event::Pointer {
+        state: Code::CompositorConfirmed,
+    });
     pointer.destroy();
     manager.destroy();
     connection.roundtrip().map_err(|_| Error::Unconfirmed)?;

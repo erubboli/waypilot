@@ -3,6 +3,7 @@
 use super::{LocalLookup, Mode, Runtime, controls};
 use controls::{Observation, Outcome};
 use std::time::{Duration, Instant};
+use waypilot_core::diagnostics::{Code, Event, emit};
 use waypilot_core::{
     annotations::{Annotation, AnnotationKind},
     context::DesktopContext,
@@ -81,8 +82,20 @@ impl Runtime {
             || self.suggested_task(ctx, goal).as_ref() != Some(review.task.as_ref())
             || !self.begin_navigation(cancel.clone())
         {
+            emit(Event::Review {
+                action: Code::Group,
+                state: if review.expired() {
+                    Code::Expired
+                } else {
+                    Code::Rejected
+                },
+            });
             return None;
         }
+        emit(Event::Review {
+            action: Code::Group,
+            state: Code::Approved,
+        });
         Some(Approved { review, cancel })
     }
 }
@@ -95,7 +108,25 @@ impl Approved {
         self.review.task.target()
     }
     pub fn run(self, focused: impl Fn() -> bool, progress: impl FnMut(&str)) -> Report {
-        self.review.run(&self.cancel, focused, progress)
+        let changes = self.review.changes.len();
+        let result = self.review.run(&self.cancel, focused, progress);
+        let (attempts, state) = match result {
+            Report::Verified { actions, .. } => (actions, Code::Verified),
+            Report::Stopped { actions } => (
+                actions,
+                if self.cancel.check().is_err() {
+                    Code::Cancelled
+                } else {
+                    Code::Stopped
+                },
+            ),
+        };
+        emit(Event::Task {
+            changes,
+            attempts,
+            state,
+        });
+        result
     }
 }
 
@@ -272,7 +303,16 @@ fn drive<T>(
             if !guard() {
                 return Report::Stopped { actions };
             }
-            match observe(i) {
+            let observation = observe(i);
+            emit(Event::Verify {
+                step: i + 1,
+                state: match observation {
+                    Observation::Ready(_) => Code::Ready,
+                    Observation::Satisfied => Code::Satisfied,
+                    Observation::Unknown => Code::Unknown,
+                },
+            });
+            match observation {
                 Observation::Satisfied => *done = true,
                 Observation::Ready(ticket) if !*done => {
                     if next.is_none() {

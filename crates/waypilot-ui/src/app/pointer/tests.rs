@@ -73,6 +73,25 @@ fn zoom_prompt_reaches_a_visible_run_button_then_reports_refusal() {
         (s.entry.clone(), run)
     };
     UiState::connect_pointer(&st);
+    let trace = (std::env::var("XDG_STATE_HOME").as_deref() == Ok("/run/fixture/state"))
+        .then(|| waypilot_core::diagnostics::start().unwrap());
+    let verify_trace = |expected: &str| {
+        if let Some(session) = trace {
+            session.finish().unwrap();
+            let log = std::fs::read_to_string("/run/fixture/state/waypilot/diagnostics/last.jsonl")
+                .unwrap();
+            assert!(log.contains(expected), "{log}");
+            for private in [
+                "increase zoom",
+                "150%",
+                "test - WordCraft",
+                "ai.storyteller",
+                "gesture_queued",
+            ] {
+                assert!(!log.contains(private));
+            }
+        }
+    };
     entry.set_text("increase zoom to 150%");
     entry.emit_activate();
     wait_until(|| run.is_mapped());
@@ -83,6 +102,7 @@ fn zoom_prompt_reaches_a_visible_run_button_then_reports_refusal() {
         assert!(!s.session.pointer_pending());
         let reason = s.pointer.as_ref().unwrap().description.text();
         assert!(reason.contains("wider"), "{reason}");
+        verify_trace("\"blocked\"");
         return;
     }
     assert_eq!(st.borrow().phase_chip.text(), "AWAITING APPROVAL");
@@ -105,4 +125,5 @@ fn zoom_prompt_reaches_a_visible_run_button_then_reports_refusal() {
         s.guidance_summary.text()
     );
     assert!(!run.is_mapped());
+    verify_trace("\"unavailable\"");
 }

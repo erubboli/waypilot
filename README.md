@@ -44,6 +44,22 @@ cargo run -p waypilot-cli -- gui
 cargo run -p waypilot-cli -- gui --demo
 ```
 
+## Debug a test session
+
+Diagnostic recording is **off by default**. Start the GUI with `--debug` for the run you want to investigate. Use your normal provider or local pointer mode. In another terminal, follow the trace or read it after the GUI closes:
+
+```sh
+waypilot gui --debug --provider codex
+waypilot logs --follow        # Ctrl+C stops the reader, not Waypilot
+waypilot logs --last-session  # most recent debug run, including an active one
+```
+
+The trace is local JSON Lines. Each record has `unix_ms`, `since_start_ms` and a cumulative `dropped` count. Timed operations also include `elapsed_ms`. Look for `review` before `action`. A pointer `gesture_queued` means the client queued input. `compositor_confirmed` means a protocol roundtrip finished, **not** that the application changed. Check the subsequent verification or task outcome. A failed review or a missing action is different from an unverified result.
+
+Waypilot records phase and policy transitions, window dimensions and scale, OCR counts, confidence, provider and timing, observation-local mark IDs, action types and outcomes. No screenshots, titles, labels, prompts, field values, credentials or raw provider responses are stored in the trace. Timing and action types still reveal activity. Review the log before sharing it.
+
+Each debug launch replaces `${XDG_STATE_HOME:-$HOME/.local/state}/waypilot/diagnostics/last.jsonl` (directory `0700`, file `0600`). Only one debug writer can run at a time. Normal launches leave the last trace alone. A bounded queue drops events rather than blocking the desktop; recording ends after 4,096 events with a `limit` marker. Reproduce a problem before starting another debug session.
+
 ## Share a window
 
 On Arch install `gstreamer`, `gst-plugins-base`, `gst-plugin-pipewire`, `tesseract` and `tesseract-data-eng`. Choose **Share window** and select one non-sensitive application in the desktop picker. Waypilot requests a hidden cursor and no persistent permission. It rejects monitors and unconfirmed source types.
