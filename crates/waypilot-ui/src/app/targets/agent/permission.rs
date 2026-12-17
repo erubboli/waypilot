@@ -160,6 +160,10 @@ impl UiState {
         self.session
             .preview_click(&self.context, &self.entry.text())
     }
+    pub(in crate::app) fn click_armed(&self) -> bool {
+        self.targets.agent.permission.armed.is_some()
+    }
+
     pub(super) fn permission_notice(&self) -> Option<&'static str> {
         self.targets
             .agent

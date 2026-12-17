@@ -213,6 +213,12 @@ impl UiState {
         self.sync_widgets();
     }
 
+    fn trace_desktop(&self, reason: diagnostics::Code) {
+        if self.click_armed() || self.targets.busy() || self.session.pointer_pending() {
+            diagnostics::emit(diagnostics::Event::Desktop { reason });
+        }
+    }
+
     fn desktop_changed(&mut self) {
         self.disarm_click(diagnostics::Code::DesktopEvent);
         if self.session.pointer_pending() {
@@ -234,6 +240,7 @@ impl UiState {
         let monitors_changed = self.context.monitors != next_ctx.monitors;
         self.context = next_ctx;
         if monitors_changed || previous != self.selected_window() {
+            self.trace_desktop(diagnostics::Code::ContextChanged);
             self.desktop_changed();
         }
 
@@ -1300,10 +1307,28 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         let mut events = waypilot_hyprland::events::subscribe();
         glib::spawn_future_local(async move {
             while let Some(change) = events.next().await {
-                if change == waypilot_hyprland::events::DesktopChange::VerifySource {
+                use diagnostics::Code;
+                use waypilot_hyprland::events::DesktopChange;
+                let invalidate = {
+                    let s = st.borrow();
+                    let invalidate = change.invalidates_targets(
+                        s.context.active_window.as_ref().map(|w| w.address.as_str()),
+                        s.selected_window().as_ref().map(|w| w.address.as_str()),
+                    );
+                    s.trace_desktop(match change {
+                        DesktopChange::Title(None) => Code::UnknownTitle,
+                        DesktopChange::Title(_) if !invalidate => Code::BackgroundTitle,
+                        DesktopChange::Title(_) => Code::TargetTitle,
+                        DesktopChange::Focus => Code::Focus,
+                        DesktopChange::VerifySource => Code::VerifySource,
+                        DesktopChange::Refresh => Code::LayoutChange,
+                    });
+                    invalidate
+                };
+                if change == DesktopChange::VerifySource {
                     st.borrow_mut().verify_shared_source();
                 }
-                request_refresh(&st, true);
+                request_refresh(&st, invalidate);
             }
         });
     }
