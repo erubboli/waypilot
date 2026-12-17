@@ -15,12 +15,9 @@ impl PointerReview {
             return Err("The foreground window changed. No input sent.");
         }
         let label = &target.label;
-        let mut matches = snapshot
-            .elements
-            .iter()
-            .filter(|item| item.text.as_untrusted().trim().eq_ignore_ascii_case(label));
-        let first = matches.next();
-        let count = usize::from(first.is_some()) + matches.count();
+        let matches = waypilot_grounding::action_candidates(label, &snapshot.elements);
+        let first = matches.first();
+        let count = matches.len();
         emit(Event::Grounding {
             matches: count,
             best_confidence: first.filter(|_| count == 1).map(|e| e.confidence),
@@ -33,10 +30,16 @@ impl PointerReview {
         if count != 1 {
             return Err("Multiple matching labels in the foreground window. No click available.");
         }
-        let plan = waypilot_grounding::build_grounded_guidance(label, snapshot);
-        let bounds = unique_bounds(&plan, label)
-            .filter(|b| *b == element.overlay_bounds)
-            .ok_or("Cannot verify a unique high-confidence target in the foreground app.")?;
+        if !element
+            .text
+            .as_untrusted()
+            .trim()
+            .eq_ignore_ascii_case(label)
+            || !(0.85..=1.).contains(&element.confidence)
+        {
+            return Err("Cannot verify a whole, high-confidence label in the foreground app.");
+        }
+        let bounds = element.overlay_bounds;
         let review = Self {
             target: target.clone(),
             bounds,
@@ -60,7 +63,24 @@ impl PointerReview {
             Gesture::Click,
             cancel,
             None,
-            |hud, _| self.read(cancel, hud),
+            |hud, _| {
+                let snapshot = waypilot_grounding::inspect_action_region(
+                    &self.target.window,
+                    &self.target.monitor,
+                    hud,
+                    &self.target.label,
+                    cancel,
+                )
+                .ok()?;
+                Some(
+                    Self::from_visual_hint(&self.target, &snapshot, self.generation).is_ok_and(
+                        |now| {
+                            same_label_bounds(now.bounds, self.bounds)
+                                && now.ribbon.is_some() == self.ribbon.is_some()
+                        },
+                    ),
+                )
+            },
         )
     }
 }

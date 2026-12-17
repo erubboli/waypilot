@@ -215,7 +215,7 @@ impl UiState {
                 "Foreground: {} · {}",
                 target.window.app_id, target.window.title
             ));
-            panel.detail.set_text("Run checks the foreground region locally, then clicks. It may differ from the share and include overlaps. Move the mouse or press Esc to stop.");
+            panel.detail.set_text("Run scans the foreground region, including overlaps. It may differ from the share. Keep the mouse still until the click. Esc stops.");
         }
         panel.detail.set_visible(busy || show_limit || visual);
         panel.stop.set_visible(busy);
@@ -239,7 +239,7 @@ impl UiState {
                         self.guidance_summary
                             .set_text(&format!("Running · {}", job.task.target().label));
                         self.step_detail_label
-                            .set_text("Move the mouse or press Esc to stop.");
+                            .set_text("Keep the mouse still. Movement or Esc cancels this click.");
                     }
                     if let Some((cue, _, _)) = &job.aim {
                         cues.push(cue.clone());
@@ -397,6 +397,13 @@ impl UiState {
                 return;
             };
             s.dock.clear_top();
+            // Move completely off a tiled target before scanning. A large HUD
+            // can split a label even if the center of its box is uncovered.
+            let target = task.target();
+            let mut area = target.window.bounds;
+            area.x -= f64::from(target.monitor.x);
+            area.y -= f64::from(target.monitor.y);
+            s.dock.avoid_control(&target.monitor, area);
             Some(grant)
         } else {
             None
@@ -435,33 +442,47 @@ impl UiState {
                 None
             };
             gio::spawn_blocking(move || {
-                let result = focus_guard(task.target())
-                    .ok_or("Cannot verify the foreground window")
-                    .and_then(|guard| {
+                let failure = std::cell::Cell::new(None);
+                let result = super::navigation::checked_focus(task.target())
+                    .map_err(|reason| {
+                        failure.set(Some(reason));
+                        "Cannot verify the foreground window"
+                    })
+                    .and_then(|check| {
+                        let guard = || {
+                            let reason = armed
+                                .as_ref()
+                                .and_then(permission::Armed::blocker)
+                                .or_else(|| check().err());
+                            failure.set(reason);
+                            reason.is_none()
+                        };
                         if let Some(grant) = grant {
                             let hud = hud.ok_or("Cannot exclude the HUD from the local scan.")?;
                             grant
-                                .run(
-                                    hud,
-                                    || {
-                                        armed.as_ref().is_none_or(permission::Armed::valid)
-                                            && guard()
-                                    },
-                                    |cue| {
-                                        let (ack, rx) = mpsc::channel();
-                                        tx.send(Event::Aim(cue, ack)).is_ok()
-                                            && rx
-                                                .recv_timeout(std::time::Duration::from_secs(2))
-                                                .is_ok()
-                                    },
-                                )
+                                .run(hud, guard, |cue| {
+                                    let (ack, rx) = mpsc::channel();
+                                    tx.send(Event::Aim(cue, ack)).is_ok()
+                                        && rx
+                                            .recv_timeout(std::time::Duration::from_secs(2))
+                                            .is_ok()
+                                })
                                 .map(Event::Finished)
                         } else {
                             task.review(&cancel, guard)
                                 .map(|review| Event::Prepared(Ok(review)))
                         }
                     });
-                let _ = tx.send(result.unwrap_or_else(|reason| Event::Prepared(Err(reason))));
+                let _ = tx.send(result.unwrap_or_else(|message| {
+                    if let Some(reason)=failure.get(){emit(Trace::Blocker{reason});}
+                    let message=match failure.get(){
+                        Some(Code::Cursor)=>"The pointer moved during the scan. Nothing clicked. Keep the mouse still until the click finishes.",
+                        Some(Code::Expired)=>"Click permission expired. No click sent.",
+                        Some(Code::Focus)=>"The foreground window changed. No click sent.",
+                        _=>message,
+                    };
+                    Event::Prepared(Err(message))
+                }));
             });
         });
     }

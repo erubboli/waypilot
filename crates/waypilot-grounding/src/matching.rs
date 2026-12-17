@@ -75,6 +75,20 @@ pub(super) fn search(query: &str, elements: &[GroundedElement]) -> Results {
     Results { exact: false, hits }
 }
 
+/// Count all same-line occurrences, even when another occurrence is a
+/// single OCR element. Callers must require a whole-label match, not a
+/// substring inside a larger label such as “Delete blank document”.
+pub fn action_candidates(label: &str, elements: &[GroundedElement]) -> Vec<GroundedElement> {
+    let phrase = normalize(label);
+    let mut hits = Vec::new();
+    if !phrase.is_empty() {
+        for line in elements.chunk_by(adjacent) {
+            match_line(line, &phrase, &mut hits);
+        }
+    }
+    hits
+}
+
 fn adjacent(a: &GroundedElement, b: &GroundedElement) -> bool {
     if a.semantic.is_some() || b.semantic.is_some() {
         return false;

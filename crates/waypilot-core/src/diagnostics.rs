@@ -160,6 +160,9 @@ pub enum Event {
         confidence: f32,
         eligible: bool,
     },
+    SparseOcr {
+        matches: usize,
+    },
     Grounding {
         matches: usize,
         best_confidence: Option<f32>,

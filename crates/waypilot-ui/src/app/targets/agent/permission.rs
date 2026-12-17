@@ -109,7 +109,7 @@ impl Armed {
             failure,
         }
     }
-    fn blocker(&self) -> Option<Code> {
+    pub(super) fn blocker(&self) -> Option<Code> {
         self.failure.get().copied().or_else(|| {
             if Instant::now() >= self.until {
                 Some(Code::Expired)

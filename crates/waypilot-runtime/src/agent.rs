@@ -359,10 +359,11 @@ impl Task {
             scale: self.target.monitor.scale,
             pointer: true,
         });
-        let snapshot = waypilot_grounding::inspect_region_ocr_cancellable(
+        let snapshot = waypilot_grounding::inspect_action_region(
             win,
             &self.target.monitor,
             Some(hud),
+            &self.target.label,
             cancel,
         )
         .map_err(|_| "Could not inspect the local region. No click sent.")?;
