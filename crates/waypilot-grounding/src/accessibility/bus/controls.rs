@@ -36,6 +36,10 @@ pub fn allowed_control(label: &str, proposal: &Proposal) -> bool {
         Proposal::Press => matches!(
             name.as_str(),
             "preview"
+                | "blank document"
+                | "blank spreadsheet"
+                | "blank workbook"
+                | "blank presentation"
                 | "print preview"
                 | "zoom in"
                 | "zoom out"

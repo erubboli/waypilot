@@ -51,6 +51,7 @@ pub enum Hud {
     PrepareTask,
     CancelTask,
     ApproveTask,
+    AllowNamedClick,
     WatchAfterClick,
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
