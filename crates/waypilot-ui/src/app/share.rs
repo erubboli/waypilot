@@ -79,7 +79,7 @@ impl UiState {
         let (label, enabled) = match &self.share {
             Share::Region | Share::Ended => ("Share window", !blocked),
             Share::Selecting(_) => ("Cancel picker", true),
-            Share::Active(..) => ("Sharing · Stop sharing", true),
+            Share::Active(..) => ("Stop sharing", true),
             Share::Closing => ("Closing…", false),
         };
         let active = matches!(self.share, Share::Active(..));
@@ -103,9 +103,9 @@ impl UiState {
                 .set_paintable(None::<&gtk4::gdk::Texture>);
         }
         self.locate_btn.set_label(if self.needs_ai_share() {
-            "Share for AI ↵"
+            "Share window ↵"
         } else if active && self.codex {
-            "Preview ↵"
+            "Preview request ↵"
         } else if ask {
             "Ask Ollama ↵"
         } else if self.pointer_enabled() {
@@ -178,6 +178,10 @@ impl UiState {
         diagnostics::submitted(route, query, allowed);
     }
     pub(super) fn submit(state: &Rc<RefCell<Self>>, query: &str) {
+        if state.borrow().targets.busy() {
+            return;
+        }
+        state.borrow().layout.more.set_active(false);
         state.borrow().trace_submission(query, false);
         if state.borrow().needs_ai_share() {
             Self::toggle_share(state);

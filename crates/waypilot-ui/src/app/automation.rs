@@ -82,7 +82,13 @@ impl UiState {
         let ui = &self.auto;
         let mode = self.session.mode();
         let running = mode != Mode::Manual;
-        let available = ready && enabled && !self.session.watching() && !running;
+        let available = ready
+            && enabled
+            && !self.session.watching()
+            && !running
+            && self.layout.more.is_active()
+            && !self.actions_requested()
+            && !self.targets.busy();
         if !available {
             ui.offer.set_active(false);
         }

@@ -1,5 +1,6 @@
 mod automation;
 mod dock;
+mod layout;
 mod pointer;
 mod share;
 mod shortcuts;
@@ -77,6 +78,7 @@ const POINTER_INTERRUPTED: &str =
 
 struct UiState {
     session: Runtime,
+    layout: layout::Layout,
     dock: dock::Controls,
     share: Share,
     share_btn: gtk4::Button,
@@ -534,9 +536,12 @@ impl UiState {
             SessionPhase::Sharing => {
                 show_drawer = true;
                 if self.codex {
-                    self.guidance_summary
-                        .set_text("Sharing one window · ChatGPT via Codex (cloud)");
-                    self.step_detail_label.set_text(self.status_notice.as_deref().unwrap_or("Type a question and press Preview. Nothing is sent until you approve. Scan UI stays local."));
+                    self.guidance_summary.set_text("Window shared · ChatGPT");
+                    self.step_detail_label.set_text(
+                        self.status_notice.as_deref().unwrap_or(
+                            "Choose Preview request to check what will be sent to OpenAI.",
+                        ),
+                    );
                 } else if let Some(model) = &self.ollama_model {
                     self.guidance_summary
                         .set_text(&format!("Sharing one window · Local Ollama · {model}"));
@@ -582,7 +587,7 @@ impl UiState {
                     self.step_detail_label.set_text("Checking the changed window. Stop auto cancels this request and returns to Manual.");
                 } else if self.session.awaiting_approval() {
                     self.guidance_summary
-                        .set_text("CLOUD · OpenAI · Codex default model");
+                        .set_text("Review before sending to OpenAI");
                     self.step_detail_label.set_text(
                         self.session
                             .preview_caption()
@@ -610,9 +615,15 @@ impl UiState {
                     show_drawer = true;
                     self.guidance_summary.set_text(&plan.summary);
                     if let Some(step) = plan.steps.get(session.current_step_idx) {
-                        let note = self.status_notice.as_deref().unwrap_or(&step.rationale);
-                        self.step_detail_label
-                            .set_text(&format!("{}  —  {}", step.instruction, note));
+                        if self.session.goal().is_some() {
+                            self.guidance_summary.set_text(&step.instruction);
+                            self.step_detail_label
+                                .set_text(self.status_notice.as_deref().unwrap_or(&plan.summary));
+                        } else {
+                            let note = self.status_notice.as_deref().unwrap_or(&step.rationale);
+                            self.step_detail_label
+                                .set_text(&format!("{}  —  {}", step.instruction, note));
+                        }
                         self.prev_btn.set_sensitive(session.current_step_idx > 0);
                         self.next_btn
                             .set_sensitive(session.current_step_idx + 1 < plan.steps.len());
@@ -663,6 +674,7 @@ impl UiState {
         self.render_agent(&mut active_anns);
         self.render_pointer(&mut active_anns);
         self.render_task_status();
+        self.render_layout();
         self.overlay.set_annotations(active_anns);
     }
 }
@@ -735,11 +747,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     let status_dot = gtk4::Label::new(Some("●"));
     status_dot.add_css_class("wp-dot-idle");
 
-    let wordmark = gtk4::Label::new(Some(if diagnostics::enabled() {
-        "DEBUG · logs questions"
-    } else {
-        "WAYPILOT"
-    }));
+    let wordmark = gtk4::Label::new(Some("WAYPILOT"));
     wordmark.add_css_class("wp-wordmark");
 
     let phase_chip = gtk4::Label::new(Some("READY"));
@@ -760,15 +768,15 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         "Scan shared pixels, or inspect the selected region using OCR and accessibility labels (Ctrl+D)",
     ));
 
-    let shot_btn = gtk4::Button::with_label("Shot");
+    let shot_btn = gtk4::Button::with_label("Open screenshot");
     shot_btn.add_css_class("wp-ghost-btn");
     shot_btn.set_tooltip_text(Some("Inspect a local screenshot via portal (Ctrl+O)"));
 
-    let help_btn = gtk4::Button::with_label("?");
+    let help_btn = gtk4::Button::with_label("Shortcuts");
     help_btn.add_css_class("wp-ghost-btn");
     help_btn.set_tooltip_text(Some("Toggle keyboard shortcut bar (? or F1)"));
 
-    let stop_btn = gtk4::Button::with_label("ESC");
+    let stop_btn = gtk4::Button::with_label("Stop · Esc");
     stop_btn.add_css_class("wp-stop-btn");
     stop_btn.set_tooltip_text(Some(
         "Emergency Stop: clear overlays & revoke session (Esc)",
@@ -781,11 +789,14 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     top_row.append(&status_dot);
     top_row.append(&wordmark);
     top_row.append(&phase_chip);
-    top_row.append(&target_btn);
+    let layout = layout::Layout::new(&target_btn);
     top_row.append(&spacer);
-    top_row.append(&scan_btn);
-    top_row.append(&shot_btn);
-    top_row.append(&help_btn);
+    top_row.append(&layout.more);
+    let utilities = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    for button in [&scan_btn, &shot_btn, &help_btn] {
+        utilities.append(button);
+    }
+    layout.tools.append(&utilities);
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     let mut dock = dock::Controls::new(
         &pill_win,
@@ -793,10 +804,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         &top_row,
         &wordmark,
         vec![
-            target_btn.clone().upcast(),
-            scan_btn.clone().upcast(),
-            shot_btn.clone().upcast(),
-            help_btn.clone().upcast(),
+            layout.more.clone().upcast(),
             quit_btn.clone().upcast(),
             body.clone().upcast(),
         ],
@@ -812,9 +820,6 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     let prompt_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     prompt_bar.add_css_class("wp-prompt-bar");
 
-    let prompt_glyph = gtk4::Label::new(Some("❯"));
-    prompt_glyph.add_css_class("wp-prompt-glyph");
-
     let entry = gtk4::Entry::builder()
         .placeholder_text("Locate button, menu, or text on screen (Enter to scan)…")
         .hexpand(true)
@@ -824,7 +829,6 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     let locate_btn = gtk4::Button::with_label("Locate ↵");
     locate_btn.add_css_class("wp-action-btn");
 
-    prompt_bar.append(&prompt_glyph);
     prompt_bar.append(&entry);
     prompt_bar.append(&locate_btn);
     let share_btn = gtk4::Button::with_label("Share window");
@@ -931,7 +935,9 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
 
     shell.append(&top_row);
     shell.append(&body);
-    body.append(&prompt_bar);
+    body.prepend(&prompt_bar);
+    body.prepend(&layout.source);
+    body.append(&layout.tools);
     let cloud_preview = gtk4::Picture::builder()
         .height_request(160)
         .can_shrink(true)
@@ -962,6 +968,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
 
     let state = Rc::new(RefCell::new(UiState {
         session: Runtime::default(),
+        layout,
         dock,
         share: Share::default(),
         share_btn: share_btn.clone(),
@@ -1003,6 +1010,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         shortcuts_box,
     }));
 
+    UiState::connect_layout(&state);
     dock::connect(&state, &pill_win);
     if !options.force_demo {
         shortcuts::install(&state);
@@ -1237,8 +1245,11 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::F1 || (key == gdk::Key::question && !entry_ref.has_focus()) {
-                let s = st.borrow();
-                s.shortcuts_box.set_visible(!s.shortcuts_box.is_visible());
+                let mut s = st.borrow_mut();
+                let show = !s.shortcuts_box.is_visible();
+                s.layout.more.set_active(true);
+                s.sync_widgets();
+                s.shortcuts_box.set_visible(show);
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed

@@ -43,7 +43,8 @@ pub(super) struct Panel {
 }
 impl Panel {
     pub(super) fn new(parent: &gtk4::Box) -> Self {
-        let prepare = gtk4::Button::with_label("Do it for me · review changes");
+        let prepare = gtk4::Button::with_label("Review changes");
+        prepare.add_css_class("wp-action-btn");
         let approve = gtk4::Button::with_label("Approve listed changes once");
         let stop = gtk4::Button::with_label("Stop task");
         let detail = gtk4::Label::builder()
@@ -87,7 +88,8 @@ impl Panel {
 }
 impl UiState {
     fn task(&self) -> Option<Task> {
-        if self.context_stale
+        if !self.actions_requested()
+            || self.context_stale
             || !matches!(self.share, Share::Active(..))
             || self.targets.search.is_some()
         {
@@ -99,7 +101,9 @@ impl UiState {
     }
     pub(in crate::app) fn render_agent(&mut self, cues: &mut Vec<Annotation>) {
         let task = self.task();
-        let show_limit = task.is_none()
+        let show_limit = self.actions_requested()
+            && task.is_none()
+            && !self.targets.find.is_visible()
             && !self.context_stale
             && self.session.state().phase == super::SessionPhase::Guiding
             && matches!(self.share, Share::Active(..))
@@ -148,10 +152,13 @@ impl UiState {
             "After click, ask local Ollama once on the next changed shared frame"
         }));
         panel.prepare.set_label(if visual {
-            "Do it for me · scan local region"
+            "Scan local region to review click"
         } else {
-            "Do it for me · review changes"
+            "Review changes"
         });
+        if panel.prepare.is_visible() && !self.layout.more.is_active() {
+            self.targets.find.set_visible(false);
+        }
         panel.approve.set_label(if visual {
             "Approve one click"
         } else {
@@ -161,7 +168,7 @@ impl UiState {
             panel.detail.set_text(if self.session.visual_attempted() {
                 "Click approval used. Continue for a fresh observation."
             } else {
-                "Guidance only · no eligible marked click or native changes in this view."
+                "No supported action in this view. Follow the instruction, then choose Continue."
             });
         } else if !busy && let Some(task) = panel.offered.as_ref().filter(|t| t.visual()) {
             let target = task.target();
@@ -370,7 +377,11 @@ impl UiState {
         let weak = Rc::downgrade(state);
         panel.stop.connect_clicked(move |_| {
             if let Some(st) = weak.upgrade() {
-                st.borrow_mut().cancel_navigation();
+                let mut s = st.borrow_mut();
+                if !s.targets.agent.running() {
+                    s.return_to_guidance();
+                }
+                s.cancel_navigation();
             }
         });
         let weak = Rc::downgrade(state);

@@ -36,9 +36,7 @@ impl Panel {
             row.append(button);
         }
         drawer.append(&row);
-        let history = gtk4::Expander::new(Some(
-            "Review recent instructions and feedback included with this frame",
-        ));
+        let history = gtk4::Expander::new(Some("Recent steps included with this frame"));
         let text = gtk4::Label::builder()
             .wrap(true)
             .xalign(0.)
@@ -82,8 +80,15 @@ impl UiState {
             same_goal && !self.context_stale,
             self.session.watching(),
         );
+        let busy = self.targets.busy();
+        ui.row
+            .set_visible(active && !busy && self.session.state().phase == SessionPhase::Guiding);
+        ui.watch
+            .set_visible(active && (self.session.watching() || self.layout.more.is_active()));
+        ui.stuck
+            .set_visible(active && (self.layout.more.is_active() || !self.actions_requested()));
         self.dock.task(
-            active && self.session.state().phase == SessionPhase::Guiding,
+            active && !busy && self.session.state().phase == SessionPhase::Guiding,
             same_goal && !self.context_stale,
             self.session.watching(),
             self.session.awaiting_approval(),

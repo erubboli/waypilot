@@ -329,6 +329,25 @@ button.wp-ghost-btn {{
     font-size: 11px;
 }}
 
+button.wp-choice {{
+    background-image: none;
+    background-color: transparent;
+    color: {fg};
+    border: 1px solid {fg_border_subtle};
+    border-radius: {small_r}px;
+    min-height: 28px;
+    padding: 2px 10px;
+    font-size: 13px;
+}}
+button.wp-choice:hover {{ background-color: {fg_fill_hover}; }}
+button.wp-choice:checked, button.wp-ghost-btn:checked {{
+    background-color: {accent_fill};
+    color: {accent};
+    border-color: {accent_border};
+    font-weight: bold;
+}}
+.wp-shell button:focus-visible {{ outline: 2px solid {accent}; outline-offset: 1px; }}
+
 button.wp-ghost-btn:hover {{
     background-color: {fg_fill_hover};
     border-color: {fg_border_hover};

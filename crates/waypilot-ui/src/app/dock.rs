@@ -167,6 +167,8 @@ impl Controls {
     pub(super) fn sharing(&self, active: bool) {
         self.wordmark.set_text(if self.dock.tucked() && active {
             "SHARING"
+        } else if waypilot_core::diagnostics::enabled() {
+            "DEBUG · logs questions"
         } else {
             "WAYPILOT"
         });
