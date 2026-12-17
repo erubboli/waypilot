@@ -231,7 +231,8 @@ pub(super) fn focus_guard(target: &LocalLookup) -> Option<impl Fn() -> bool + '_
 
 impl UiState {
     pub(super) fn control_proposal(&self, scroll: bool) -> Option<Proposal> {
-        if self.session.mode() != Mode::Manual
+        if !self.actions_requested()
+            || self.session.mode() != Mode::Manual
             || self.session.watching()
             || self.session.goal() != Some(self.entry.text().as_str())
         {

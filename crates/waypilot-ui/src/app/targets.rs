@@ -33,6 +33,13 @@ impl Drop for Search {
 }
 
 impl TargetPanel {
+    pub(super) fn busy(&self) -> bool {
+        self.agent.busy()
+            || self
+                .search
+                .as_ref()
+                .is_some_and(|s| s.running || s.review.is_some() || s.result.is_none())
+    }
     pub(super) fn new(parent: &gtk4::Box) -> Self {
         let picture = gtk4::Picture::builder()
             .can_shrink(true)
@@ -121,7 +128,9 @@ impl UiState {
             Proposal::Scroll => "Review scroll",
             Proposal::SetChecked(_) => "Review checkbox",
         });
-        let eligible = self.session.mode() == waypilot_runtime::Mode::Manual
+        let more = self.layout.more.is_active();
+        let eligible = self.actions_requested()
+            && self.session.mode() == waypilot_runtime::Mode::Manual
             && !self.session.watching()
             && self.session.goal() == Some(self.entry.text().as_str());
         let panel = &mut self.targets;
@@ -158,7 +167,7 @@ impl UiState {
         }
         panel.nav.render(panel.search.as_ref());
         panel.scroll.set_visible(
-            eligible
+            more && eligible
                 && self.session.goal().is_some()
                 && scroll_window.is_some()
                 && panel.search.is_none(),
@@ -174,7 +183,10 @@ impl UiState {
         } else {
             lookup
         };
-        panel.find.set_visible(lookup.is_some());
+        panel.find.set_visible(
+            lookup.is_some()
+                && (panel.search.is_some() || more || (eligible && proposed.is_some())),
+        );
         let target = lookup?;
         let action = format!(
             "Find “{}” in {} · {}",

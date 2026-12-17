@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Hud {
+    More,
+    Guide,
+    DoIt,
     Enter,
     Primary,
     ScanUi,

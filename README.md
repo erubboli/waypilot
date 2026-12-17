@@ -44,6 +44,15 @@ cargo run -p waypilot-cli -- gui
 cargo run -p waypilot-cli -- gui --demo
 ```
 
+## Choose how Waypilot should help
+
+Select **Use ChatGPT**, or launch with `gui --provider codex` or `gui --ollama MODEL`. Enter a goal, choose **Share window**, then select the app in the picker. Your question stays in the box.
+
+- **Guide me** (default) shows instructions. It never operates the app.
+- **Do it for me** shows reviews for supported actions. You can switch to it after receiving instructions without asking again. Choosing it does not authorize input. Check the named app, then approve or decline the specific action.
+
+**More** contains local scanning, screenshots, shortcuts and other tools. In Guide me, it also shows automatic follow-up options after an answer. Those options watch for changes; they do not execute instructions. **Stop · Esc** cancels pending work and revokes sharing.
+
 ## Debug a test session
 
 Diagnostic recording is **off by default**. **Debug mode saves submitted questions in plain text.** Do not enter secrets or personal information while debugging. Start the GUI with `--debug` for the run you want to investigate. Use your normal provider or local pointer mode. In another terminal, follow the trace or read it after the GUI closes:
@@ -86,7 +95,7 @@ target/debug/waypilot gui --provider codex
 `providers test codex` checks login only. To try vision:
 
 1. Choose **Share window** and pick a non-sensitive application. Type a question such as “How can I save a copy?”
-2. Press **Preview**. Waypilot prepares one marked snapshot locally. Review the thumbnail and question. The preview expires after 60 seconds.
+2. Press **Preview request**. Waypilot prepares one marked snapshot locally. Review the thumbnail and question. The preview expires after 60 seconds.
 3. Click **Send this frame, labels and question to OpenAI once** to submit that observation through the default Codex model. By default, every request needs a new preview and approval. **Scan UI** remains local.
 
 `Esc` stops sharing and cancels pending work. It cannot recall data already sent. Waypilot uses an ephemeral, read-only Codex invocation with shell tools and web search disabled, and a private temporary directory in `/dev/shm`. It does not read login tokens, switch to API keys or execute returned instructions. Codex runs as a separate application; use a trusted installation and review your account's data controls before sharing. This is a CLI integration, not native OAuth or the Codex app-server.
@@ -102,7 +111,7 @@ target/debug/waypilot providers test gemma3:4b
 target/debug/waypilot gui --ollama gemma3:4b
 ```
 
-`providers test` checks model metadata, not inference. Choose **Share window**, select one non-sensitive application, then ask a question such as “How can I save a copy?” with **Ask Ollama** or Enter. **Scan UI** still uses OCR only. Before sharing, **Share for AI** opens the window picker without calling Ollama. Submit the goal again once sharing is active. Demo and automatic startup scans cannot be combined with `--ollama`.
+`providers test` checks model metadata, not inference. Choose **Share window**, select one non-sensitive application, then ask a question such as “How can I save a copy?” with **Ask Ollama** or Enter. **Scan UI** still uses OCR only. Before sharing, **Share window** opens the window picker without calling Ollama. Submit the goal again once sharing is active. Demo and automatic startup scans cannot be combined with `--ollama`.
 
 Each question sends one marked PNG (up to 1568 pixels on its longest side), a table of up to 128 OCR labels and the question to `127.0.0.1:11434`. HTTP proxies, redirects and models identified as remote are disabled. Use a server you control: the client cannot verify what another process does with its inputs. Model output alone cannot operate the desktop. Press `Esc` to cancel and stop sharing.
 
@@ -145,9 +154,9 @@ On Wayland layer-shell, **Move** (`Ctrl+Shift+M`) cycles between top center, bot
 
 ## Do it for me: review a visual click
 
-With `gui --provider codex` or `gui --ollama MODEL`, stay in **Manual** guidance. Type your goal and press **Share for AI** to choose a non-sensitive app. The question stays in the entry. Press **Preview** and approve the marked snapshot for ChatGPT, or **Ask Ollama** for local inference. Do not switch to **Local pointer · no AI** for a model-assisted task.
+With `gui --provider codex` or `gui --ollama MODEL`, choose **Do it for me**. Type your goal and press **Share window** to choose a non-sensitive app. The question stays in the entry. Press **Preview request** and approve the marked snapshot for ChatGPT, or **Ask Ollama** for local inference. Do not switch to **Local pointer · no AI** for a model-assisted task.
 
-If the model suggests a single supported press on a unique, high-confidence mark, Waypilot offers **Do it for me · scan local region** on supported compositors. Check the foreground app named above that button. It can differ from the shared window. Clicking this button authorizes a separate local `grim` scan that can include overlapping windows. It does not send those pixels to the model or click anything. Only the suggested label crosses over, never portal coordinates.
+If the model suggests a single supported press on a unique, high-confidence mark, Waypilot offers **Scan local region to review click** on supported compositors. Check the foreground app named above that button. It can differ from the shared window. Clicking this button authorizes a separate local `grim` scan that can include overlapping windows. It does not send those pixels to the model or click anything. Only the suggested label crosses over, never portal coordinates.
 
 When fresh OCR independently identifies one eligible control, check the amber target and choose **Approve one click** or **Guide me instead**. The click uses the guarded virtual pointer on one unrotated output, including XWayland. A missing, ambiguous or unsupported target stays guidance-only. One observation can authorize at most one visual click. An unchanged label is not proof of success.
 
@@ -157,7 +166,7 @@ Choose **Continue** to reassess the new shared view with the same goal. Alternat
 
 In **Manual** mode, share a trusted native Wayland application and ask ChatGPT or Ollama for a change, for example “Wrap long lines and switch the theme to Dark.” Keep the relevant controls visible. For a dropdown or list, include the exact new option in the question. The model identifies the controls, not the option index or any desktop coordinates.
 
-Guidance is the default. **Do it for me · review changes** appears when the entire answer consists of one to three supported, marked display checkbox or selection changes and the foreground app is eligible for native accessibility. Click it to check the controls locally. **Check the name and title of the foreground window**, which can differ from the portal share. Compare the amber targets and the list with what you asked for. Choose **Guide me instead** to decline or **Approve listed changes once** to run them.
+In **Do it for me**, **Review changes** appears when the entire answer consists of one to three supported, marked display checkbox or selection changes and the foreground app is eligible for native accessibility. Click it to check the controls locally. **Check the name and title of the foreground window**, which can differ from the portal share. Compare the amber targets and the list with what you asked for. Choose **Guide me instead** to decline or **Approve listed changes once** to run them.
 
 Waypilot checks every control again between actions. It skips changes already satisfied by an earlier action and stops if a result is unclear, a control moves, focus changes, or an effect is reversed. Reviews expire after 18 seconds; execution has at most 10 seconds. Move the pointer, press Esc in the HUD or use `waypilot stop` to interrupt. Completed changes are not rolled back. The local loop sends no further frames. **Continue** requests a fresh model assessment under the usual sharing rules and cannot reuse approval.
 
@@ -181,7 +190,7 @@ This is not general pointer or keyboard automation. Only native menu branches wi
 
 ## Press a button or change a checkbox
 
-In **Manual** mode, try “Turn on Word wrap” with the **Word wrap** checkbox visible, or “Press Preview” with a visible **Preview** button. When the model identifies a supported label, choose **Review checkbox** or **Review button**. Waypilot independently looks up the named control in the focused native Wayland app. Verify the window, amber highlight and proposed change before approving it once. Use **Skip** to cancel.
+In **Do it for me**, open **More** for individual actions and try “Turn on Word wrap” with the **Word wrap** checkbox visible, or “Press Preview” with a visible **Preview** button. When the model identifies a supported label, choose **Review checkbox** or **Review button**. Waypilot independently looks up the named control in the focused native Wayland app. Verify the window, amber highlight and proposed change before approving it once. Use **Skip** to cancel.
 
 The first version supports a limited set of English names for navigation and display controls, including Preview, Zoom In, Zoom Out, Settings, Word wrap, Show line numbers, Show grid and Match case. It does not activate arbitrary labels, type text or submit forms. The application defines what its buttons actually do; use trusted apps only. A control must be unique, visible, enabled, and expose the expected accessibility role and action. Ambiguous, already-satisfied, unsupported or stale requests never get a fallback coordinate click.
 
@@ -207,7 +216,7 @@ Both reviews expire after 18 seconds. The app, options or initial position must 
 
 ## Local pointer and Wordcraft tasks (experimental)
 
-Launch your application normally. Choose **Local pointer** in Waypilot for a Wayland or XWayland window that lacks accessible controls. This separate mode uses `grim` and English Tesseract, not the portal or a model. Region capture can include overlapping content. Use a trusted, non-sensitive window with no overlays and one unrotated monitor.
+Launch your application normally. Choose **More → Local pointer · no AI** in Waypilot for a Wayland or XWayland window that lacks accessible controls. This separate mode uses `grim` and English Tesseract, not the portal or a model. Region capture can include overlapping content. Use a trusted, non-sensitive window with no overlays and one unrotated monitor.
 
 Waypilot uses Hyprland’s logical coordinates and Wayland input for both window types. For XWayland the visible client list must also confirm the same unpinned window, process, class, title, workspace, output and bounds. These checks cannot authenticate an X11 application or detect every popup. AT-SPI actions remain native-only; Waypilot never silently substitutes a click.
 

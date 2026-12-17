@@ -13,7 +13,7 @@ use waypilot_runtime::{Gesture, LocalRequest, Mode, PointerReview};
 pub(super) struct Panel {
     enabled: bool,
     switch: gtk4::Button,
-    provider: gtk4::Button,
+    row: gtk4::Box,
     note: gtk4::Label,
     card: gtk4::Box,
     actions: gtk4::Box,
@@ -36,10 +36,6 @@ impl Panel {
             .build();
         note.add_css_class("wp-drawer-detail");
         row.append(&switch);
-        let provider = gtk4::Button::new();
-        provider.add_css_class("wp-ghost-btn");
-        provider.set_tooltip_text(Some("Choose guidance for the next share. ChatGPT requires a preview and separate consent before sending anything."));
-        row.append(&provider);
         row.append(&note);
         body.append(&row);
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
@@ -68,7 +64,7 @@ impl Panel {
         Self {
             enabled,
             switch,
-            provider,
+            row,
             note,
             card,
             actions: buttons,
@@ -80,21 +76,7 @@ impl Panel {
             review: None,
         }
     }
-    fn modes(
-        &self,
-        sharing: bool,
-        available: bool,
-        codex: Option<bool>,
-        suggestion: Option<String>,
-    ) {
-        self.provider
-            .set_visible(!self.enabled && !sharing && codex.is_some());
-        self.provider.set_label(if codex == Some(true) {
-            "ChatGPT selected · use local OCR"
-        } else {
-            "Use ChatGPT guidance"
-        });
-        self.provider.set_sensitive(available);
+    fn modes(&self, sharing: bool, available: bool, suggestion: Option<String>) {
         self.switch.set_sensitive(available);
         self.switch.set_visible(!sharing || suggestion.is_some());
         self.note.set_visible(self.enabled || suggestion.is_some());
@@ -223,7 +205,7 @@ impl UiState {
             None
         }
     }
-    fn can_switch(&self) -> bool {
+    pub(super) fn can_switch(&self) -> bool {
         !self.context_stale
             && !matches!(
                 self.session.state().phase,
@@ -267,13 +249,12 @@ impl UiState {
         let Some(panel) = &mut self.pointer else {
             return;
         };
-        self.share_btn.set_visible(!panel.enabled);
-        panel.modes(
-            self.share.running(),
-            available,
-            self.ollama_model.is_none().then_some(self.codex),
-            suggestion,
+        panel.row.set_visible(
+            panel.enabled
+                || (self.layout.more.is_active()
+                    && (!self.share.running() || suggestion.is_some())),
         );
+        panel.modes(self.share.running(), available, suggestion);
         if panel.enabled && (self.codex || self.ollama_model.is_some()) {
             panel.switch.set_label("Use AI · share window");
         }
@@ -365,7 +346,6 @@ impl UiState {
         };
         use super::{Hud, trace_button};
         for (button, control) in [
-            (&panel.provider, Hud::Provider),
             (&panel.switch, Hud::PointerMode),
             (&panel.click, Hud::ApproveClick),
             (&panel.zoom, Hud::ApproveZoom),
@@ -375,20 +355,6 @@ impl UiState {
             trace_button(button, control);
         }
         let weak = Rc::downgrade(state);
-        panel.provider.connect_clicked(move |_| {
-            if let Some(st) = weak.upgrade() {
-                let mut s = st.borrow_mut();
-                if !s.share.running()
-                    && !s.pointer_enabled()
-                    && s.ollama_model.is_none()
-                    && s.can_switch()
-                {
-                    s.codex = !s.codex;
-                    s.sync_widgets();
-                }
-            }
-        });
-        let weak = Rc::downgrade(state);
         panel.switch.connect_clicked(move |_| {
             if let Some(st) = weak.upgrade() {
                 let mut s = st.borrow_mut();
@@ -396,6 +362,7 @@ impl UiState {
                     s.pointer_enabled() && (s.codex || s.ollama_model.is_some()) && s.can_switch();
                 let prompt = s.entry.text();
                 s.change_pointer_mode();
+                s.layout.more.set_active(false);
                 if share && !s.pointer_enabled() {
                     s.entry.set_text(&prompt);
                 }
@@ -451,7 +418,7 @@ impl UiState {
 
 #[test]
 #[ignore = "requires an isolated GTK display"]
-fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() {
+fn pointer_modes_require_explicit_handoff() {
     gtk4::init().unwrap();
     let make = || gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     let (drawer, body) = (make(), make());
@@ -482,22 +449,20 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     assert!(panel.review.is_none());
     panel.clear();
     assert!(!panel.card.is_visible());
-    panel.modes(false, true, Some(false), None);
-    assert!(panel.provider.is_visible() && panel.switch.is_visible());
-    panel.modes(true, true, Some(true), None);
-    assert!(!panel.provider.is_visible() && !panel.switch.is_visible());
-    panel.modes(true, true, Some(true), Some("increase zoom to 120%".into()));
+    panel.modes(false, true, None);
+    assert!(panel.switch.is_visible());
+    panel.modes(true, true, None);
+    assert!(!panel.switch.is_visible());
+    panel.modes(true, true, Some("increase zoom to 120%".into()));
     assert!(panel.switch.label().unwrap().contains("keep 120%"));
     assert!(!panel.enabled && !panel.card.is_visible());
-    panel.modes(true, true, Some(true), Some("View".into()));
+    panel.modes(true, true, Some("View".into()));
     assert!(panel.switch.label().unwrap().contains("View"));
     assert!(panel.switch.is_visible() && !panel.card.is_visible() && !panel.enabled);
-    panel.modes(false, true, None, None);
-    assert!(!panel.provider.is_visible() && !panel.switch.label().unwrap().contains("View"));
+    panel.modes(false, true, None);
+    assert!(!panel.switch.label().unwrap().contains("View"));
     panel.enabled = true;
-    panel.modes(false, false, Some(true), None);
-    assert!(
-        !panel.switch.is_sensitive() && !panel.provider.is_visible() && panel.note.is_visible()
-    );
+    panel.modes(false, false, None);
+    assert!(!panel.switch.is_sensitive() && panel.note.is_visible());
     window.close();
 }
