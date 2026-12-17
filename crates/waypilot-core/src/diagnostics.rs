@@ -296,7 +296,6 @@ fn writer(dir: &Path) -> io::Result<(Sink, thread::JoinHandle<io::Result<()>>)> 
     let handle = thread::Builder::new()
         .name("diagnostics".into())
         .spawn(move || {
-            let _lock = lock;
             for (i, mut record) in rx.into_iter().map_while(|r| r).enumerate() {
                 if i == MAX {
                     record.event = Event::Session { state: Code::Limit };
@@ -308,7 +307,9 @@ fn writer(dir: &Path) -> io::Result<(Sink, thread::JoinHandle<io::Result<()>>)> 
                     break;
                 }
             }
-            Ok(())
+            // A concurrent fork can briefly retain the same open file
+            // description until exec. Release the writer lock before join.
+            lock.unlock()
         })?;
     Ok((
         Sink {
