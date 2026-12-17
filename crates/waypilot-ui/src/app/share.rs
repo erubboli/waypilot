@@ -178,7 +178,9 @@ impl UiState {
         diagnostics::submitted(route, query, allowed);
     }
     pub(super) fn submit(state: &Rc<RefCell<Self>>, query: &str) {
-        if state.borrow().targets.busy() {
+        if state.borrow().targets.busy()
+            || (state.borrow().run_available() && !state.borrow().layout.more.is_active())
+        {
             return;
         }
         state.borrow().layout.more.set_active(false);

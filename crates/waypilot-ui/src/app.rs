@@ -214,7 +214,7 @@ impl UiState {
     }
 
     fn desktop_changed(&mut self) {
-        self.disarm_click();
+        self.disarm_click(diagnostics::Code::DesktopEvent);
         if self.session.pointer_pending() {
             self.status_notice = Some(POINTER_INTERRUPTED.into());
         }
