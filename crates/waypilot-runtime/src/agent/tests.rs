@@ -41,6 +41,58 @@ fn fixture(changes: &[(&str, Proposal)], goal: &str) -> (Runtime, DesktopContext
 }
 
 #[test]
+fn split_action_labels_require_unique_adjacent_whole_words() {
+    use waypilot_core::policy::UntrustedObservation;
+    use waypilot_grounding::{GroundedElement, GroundingSnapshot};
+    let (mut rt, ctx) = fixture(
+        &[("Blank document", Proposal::Press)],
+        "create a new blank document",
+    );
+    rt.state.active_plan.as_mut().unwrap().steps[0]
+        .snapshot_target
+        .as_mut()
+        .unwrap()
+        .pointer_hint = true;
+    let task = rt
+        .suggested_task(&ctx, "create a new blank document")
+        .unwrap();
+    let word = |id, text: &str, x| GroundedElement {
+        id,
+        text: UntrustedObservation::new(text.into()),
+        overlay_bounds: LogicalRect::new(x, 200., 40., 12.),
+        confidence: 0.93,
+        semantic: None,
+    };
+    let mut scan = GroundingSnapshot {
+        window_app_id: task.target.window.app_id.clone(),
+        window_title: task.target.window.title.clone(),
+        buffer_size: (1600, 900),
+        elapsed_ms: 0,
+        cached_tiles: 0,
+        total_tiles: 1,
+        accessibility: None,
+        elements: vec![word(1, "Blank", 400.), word(2, "document", 450.)],
+    };
+    let bounds = task
+        .resolve_scan(&scan, Instant::now())
+        .unwrap()
+        .annotations()
+        .next()
+        .unwrap()
+        .target_bounds;
+    assert_eq!(bounds, LogicalRect::new(400., 200., 90., 12.));
+    scan.elements.push(word(3, "Blank document", 600.));
+    assert!(task.resolve_scan(&scan, Instant::now()).is_err());
+    scan.elements.pop();
+    scan.elements[1].confidence = 0.75;
+    assert!(task.resolve_scan(&scan, Instant::now()).is_err());
+    scan.elements[1] = word(2, "document", 560.);
+    assert!(task.resolve_scan(&scan, Instant::now()).is_err());
+    scan.elements = vec![word(1, "Delete Blank document", 400.)];
+    assert!(task.resolve_scan(&scan, Instant::now()).is_err());
+}
+
+#[test]
 fn visual_press_requires_a_hint_and_fresh_local_evidence_before_approval() {
     use waypilot_core::policy::UntrustedObservation;
     use waypilot_grounding::{GroundedElement, GroundingSnapshot};

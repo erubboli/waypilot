@@ -10,17 +10,25 @@ const SIDE: i32 = 16;
 const TOP: i32 = 36;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct Position {
     bottom: bool,
-    right: bool,
+    align: Align,
 }
 
 impl Position {
     fn bounds(self, screen: LogicalRect, width: f64, height: f64) -> LogicalRect {
-        let x = if self.right {
-            screen.width - width - f64::from(SIDE)
-        } else {
-            (screen.width - width) / 2.
+        let x = match self.align {
+            Align::Left => f64::from(SIDE),
+            Align::Center => (screen.width - width) / 2.,
+            Align::Right => screen.width - width - f64::from(SIDE),
         };
         let y = if self.bottom {
             screen.height - height - f64::from(SIDE)
@@ -33,10 +41,20 @@ impl Position {
     fn apply(self, window: &gtk4::ApplicationWindow) {
         layer_shell::set_anchor(window, Edge::Top, !self.bottom);
         layer_shell::set_anchor(window, Edge::Bottom, self.bottom);
-        layer_shell::set_anchor(window, Edge::Right, self.right);
+        layer_shell::set_anchor(window, Edge::Left, self.align == Align::Left);
+        layer_shell::set_anchor(window, Edge::Right, self.align == Align::Right);
         layer_shell::set_margin(window, Edge::Top, if self.bottom { 0 } else { TOP });
         layer_shell::set_margin(window, Edge::Bottom, if self.bottom { SIDE } else { 0 });
-        layer_shell::set_margin(window, Edge::Right, if self.right { SIDE } else { 0 });
+        layer_shell::set_margin(
+            window,
+            Edge::Left,
+            if self.align == Align::Left { SIDE } else { 0 },
+        );
+        layer_shell::set_margin(
+            window,
+            Edge::Right,
+            if self.align == Align::Right { SIDE } else { 0 },
+        );
     }
 }
 
@@ -58,7 +76,7 @@ impl Dock {
         } else {
             Some(Position {
                 bottom: !self.expanded.bottom,
-                right: true,
+                align: Align::Right,
             })
         };
     }
@@ -79,18 +97,10 @@ impl Dock {
             bottom: !current.bottom,
             ..current
         };
-        for next in [
-            opposite,
-            Position {
-                right: !current.right,
-                ..opposite
-            },
-            Position {
-                right: !current.right,
-                ..current
-            },
-        ] {
-            if (self.tucked() && !next.right) || overlaps(next) {
+        for next in [opposite, current].into_iter().flat_map(|p| {
+            [p.align, Align::Right, Align::Left, Align::Center].map(|align| Position { align, ..p })
+        }) {
+            if (self.tucked() && next.align != Align::Right) || overlaps(next) {
                 continue;
             }
             if self.tucked() {
@@ -110,7 +120,11 @@ impl Dock {
         // First move always clears the default top-center footprint.
         self.expanded.bottom = !self.expanded.bottom;
         if !self.expanded.bottom {
-            self.expanded.right = !self.expanded.right;
+            self.expanded.align = if self.expanded.align == Align::Center {
+                Align::Right
+            } else {
+                Align::Center
+            };
         }
     }
 }

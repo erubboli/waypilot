@@ -61,7 +61,7 @@ fn tuck_clears_the_top_controls_and_restores_the_original_position() {
         let previous = dock;
         dock.toggle();
         assert!(dock.tucked());
-        assert!(dock.position().right);
+        assert_eq!(dock.position().align, Align::Right);
         assert_ne!(previous.position().bottom, dock.position().bottom);
         dock.move_hud();
         dock.toggle();
@@ -86,6 +86,19 @@ fn verified_controls_move_the_pill_only_when_covered() {
     assert!(dock.position().bottom);
     assert_eq!(dock.expanded, original);
     assert!(!dock.avoid(screen, (300., 55.), LogicalRect::new(0., 0., 1920., 1080.)));
+}
+
+#[test]
+fn hud_can_clear_either_half_of_a_tiled_screen() {
+    let screen = LogicalRect::new(0., 0., 2048., 1152.);
+    let mut dock = Dock::default();
+    for x in [1031., 32.] {
+        let app = LogicalRect::new(x, 38., 984., 1102.);
+        assert!(dock.avoid(screen, (620., 540.), app));
+        let hud = dock.position().bounds(screen, 620., 540.);
+        assert!(hud.x + hud.width < app.x || hud.x > app.x + app.width);
+        assert!(!dock.avoid(screen, (620., 540.), app));
+    }
 }
 
 #[test]

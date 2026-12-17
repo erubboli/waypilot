@@ -160,6 +160,8 @@ For a new ChatGPT goal that names exactly one supported control in the preview, 
 
 If Waypilot cancels the permission while waiting, **Click cancelled** explains why. A new approval is required. When the answer contains a single supported press on a unique, high-confidence mark, choose **Run · click “…” once** to execute it without asking the model again. **More → Ask again** requests another assessment instead of running an action. This button authorizes one local check and click, not a workflow or a second model request. Both paths verify a fresh local region with `grim`, briefly show the amber target and click once if the checks still pass. Local regions may contain overlapping windows and are never sent to the model. Move the pointer or press Esc in the HUD to interrupt.
 
+Before a visual click, Waypilot moves the HUD off the target window when space permits. Keep the mouse still until the click finishes. If ordinary OCR misses the label, Waypilot checks the same pixels for sparse text. It only joins closely adjacent words on a single line and rejects ambiguous or low-confidence matches.
+
 The click requires the guarded virtual pointer on one unrotated output, including XWayland. A missing, ambiguous or unsupported target blocks execution. One observation can authorize at most one visual click. An unchanged label is not proof of success.
 
 Choose **Continue** to reassess the new shared view with the same goal. Alternatively, before approval, opt in to watch once after the click. A settled change prepares another ChatGPT preview (not an upload) or asks local Ollama once. Neither choice approves another click. Unconfirmed delivery never triggers an automatic retry.

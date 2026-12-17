@@ -758,7 +758,14 @@ pub fn inspect_session<B: CaptureBackend>(
     hud_exclusion: Option<LogicalRect>,
     cancel: &Cancellation,
 ) -> Result<GroundingSnapshot, GroundingError> {
-    region_snapshot(session, window, monitor, hud_exclusion, cancel, false)
+    region_snapshot(
+        session,
+        window,
+        monitor,
+        hud_exclusion,
+        cancel,
+        RegionPass::Full,
+    )
 }
 
 /// Recheck fixed ribbon and status bar landmarks, not changing document text.
@@ -781,9 +788,16 @@ pub fn inspect_wordcraft_chrome(
         monitor,
         hud,
         cancel,
-        true,
+        RegionPass::Chrome,
     )
 }
+
+enum RegionPass<'a> {
+    Full,
+    Chrome,
+    Action(&'a str),
+}
+
 pub fn is_wordcraft(app: &str) -> bool {
     matches!(
         app,
@@ -797,13 +811,13 @@ fn region_snapshot<B: CaptureBackend>(
     monitor: &MonitorInfo,
     hud_exclusion: Option<LogicalRect>,
     cancel: &Cancellation,
-    chrome_only: bool,
+    pass: RegionPass<'_>,
 ) -> Result<GroundingSnapshot, GroundingError> {
     let started = Instant::now();
     let frame = session.sample(window.bounds, cancel)?;
     let (w, h) = frame.size();
     let gray = rgb_to_ocr_grayscale(frame.pixels());
-    let (mut raw_words, cached_tiles, total_tiles) = if chrome_only {
+    let (mut raw_words, cached_tiles, total_tiles) = if matches!(pass, RegionPass::Chrome) {
         (
             wordcraft::ribbon(&gray, w, h, window.bounds.width, cancel)?,
             0,
@@ -814,17 +828,44 @@ fn region_snapshot<B: CaptureBackend>(
         words.extend(ribbon_words(&gray, w, h, cancel)?);
         (words, cached, total)
     };
-    if is_wordcraft(&window.app_id) {
+    let needs_chrome = match pass {
+        RegionPass::Action(label) => {
+            waypilot_core::snapshot::ribbon_tab(label)
+                || label.to_ascii_lowercase().starts_with("zoom ")
+        }
+        _ => true,
+    };
+    if needs_chrome && is_wordcraft(&window.app_id) {
         wordcraft::refine(&gray, (w, h), window.bounds.width, &mut raw_words, cancel)?;
     }
     cancel.check()?;
-    let elements = finalize_words_to_elements(
+    let mut elements = finalize_words_to_elements(
         raw_words,
         (w, h),
         window.bounds,
         Some(monitor),
         hud_exclusion,
     );
+    if let RegionPass::Action(label) = pass
+        && action_candidates(label, &elements).is_empty()
+        && u64::from(w) * u64::from(h) <= 8_294_400
+    {
+        let sparse = finalize_words_to_elements(
+            action::sparse_words(&gray, w, h, cancel)?,
+            (w, h),
+            window.bounds,
+            Some(monitor),
+            hud_exclusion,
+        );
+        let hits = action_candidates(label, &sparse);
+        waypilot_core::diagnostics::emit(waypilot_core::diagnostics::Event::SparseOcr {
+            matches: hits.len(),
+        });
+        if !hits.is_empty() {
+            elements = sparse;
+        }
+    }
+    cancel.check()?;
 
     waypilot_core::diagnostics::emit(waypilot_core::diagnostics::Event::Observation {
         width: w,
@@ -951,6 +992,9 @@ pub fn inspect_png_cancellable(
 }
 
 mod matching;
+pub use matching::action_candidates;
+mod action;
+pub use action::inspect_action_region;
 
 const STOP_WORDS: &[&str] = &[
     "how", "do", "i", "where", "is", "the", "a", "an", "to", "in", "on", "for", "of", "find",
@@ -1289,6 +1333,50 @@ mod tests {
                 .steps
                 .is_empty()
         );
+    }
+
+    #[test]
+    #[ignore = "requires English Tesseract"]
+    fn sparse_action_reads_opposite_polarity_below_toolbar_without_recapturing() {
+        struct Fixture;
+        impl super::CaptureBackend for Fixture {
+            fn capture(
+                &mut self,
+                _: LogicalRect,
+                _: &Cancellation,
+            ) -> Result<waypilot_perception::Frame, super::CaptureError> {
+                let image = image::load_from_memory(include_bytes!("../tests/sparse-action.png"))
+                    .unwrap()
+                    .into_rgb8();
+                waypilot_perception::Frame::rgb(800, 450, image.into_raw())
+            }
+        }
+        let mut win = waypilot_core::demo::synthetic_desktop_context()
+            .active_window
+            .unwrap();
+        win.bounds = LogicalRect::new(40., 30., 800., 450.);
+        let monitor = test_monitor();
+        let cancel = Cancellation::default();
+        let mut session = super::CaptureSession::new(Fixture);
+        let scan = |session: &mut _, hud| {
+            super::region_snapshot(
+                session,
+                &win,
+                &monitor,
+                hud,
+                &cancel,
+                super::RegionPass::Action("Blank document"),
+            )
+            .unwrap()
+        };
+        let snapshot = scan(&mut session, None);
+        assert!(session.previous().is_none());
+        let hits = super::action_candidates("Blank document", &snapshot.elements);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].confidence >= 0.85);
+        assert!(hits[0].overlay_bounds.contains(320., 314.));
+        let masked = scan(&mut session, Some(hits[0].overlay_bounds));
+        assert!(super::action_candidates("Blank document", &masked.elements).is_empty());
     }
 
     #[test]
