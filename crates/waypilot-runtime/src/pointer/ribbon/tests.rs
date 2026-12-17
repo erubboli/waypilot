@@ -69,12 +69,7 @@ fn check_approval(xwayland: bool) {
         query: "View".into(),
     };
     runtime.live_target = Some(live);
-    assert!(
-        runtime
-            .zoom_blocker(&ctx, "View")
-            .unwrap()
-            .contains("ribbon")
-    );
+    assert!(runtime.zoom_blocker(&ctx, "View").unwrap().0 == Code::UnverifiedControl);
     assert!(runtime.zoom_blocker(&ctx, "Review").is_none());
     let unverified = runtime.pointer_review(&ctx, "View").unwrap();
     assert!(!unverified.can_click());
@@ -100,7 +95,7 @@ fn check_approval(xwayland: bool) {
     let mut narrow = runtime.pointer_review(&ctx, goal).unwrap();
     narrow.target.window.bounds.width = 984.;
     assert_eq!(narrow.zoom_start(), None);
-    assert!(narrow.zoom_blocker().unwrap().contains("wider"));
+    assert_eq!(narrow.zoom_blocker().unwrap().0, Code::NarrowWindow);
     assert!(task.zoom_blocker().is_none());
     assert!(runtime.zoom_blocker(&ctx, goal).is_none());
     assert!(runtime.pointer_review(&ctx, "View").is_none());

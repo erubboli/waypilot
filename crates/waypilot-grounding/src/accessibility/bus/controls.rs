@@ -305,7 +305,40 @@ pub(super) async fn review_on(
     })))
 }
 
+use waypilot_core::diagnostics::{Code, Event, emit};
+fn action_code(proposal: &Proposal) -> Code {
+    match proposal {
+        Proposal::Menus(_) => Code::Menu,
+        Proposal::Press => Code::Press,
+        Proposal::SetChecked(true) => Code::Check,
+        Proposal::SetChecked(false) => Code::Uncheck,
+        Proposal::Select => Code::Select,
+        Proposal::Scroll => Code::Scroll,
+        Proposal::Fill => Code::Fill,
+    }
+}
+
 pub fn review(
+    win: &WindowInfo,
+    mon: &MonitorInfo,
+    label: &str,
+    proposal: &Proposal,
+    cancel: &Cancellation,
+) -> Option<Review> {
+    let result = review_control(win, mon, label, proposal, cancel);
+    emit(Event::Review {
+        action: action_code(proposal),
+        state: if result.is_some() {
+            Code::Prepared
+        } else if cancel.check().is_err() {
+            Code::Cancelled
+        } else {
+            Code::Blocked
+        },
+    });
+    result
+}
+fn review_control(
     win: &WindowInfo,
     mon: &MonitorInfo,
     label: &str,
@@ -450,7 +483,15 @@ impl Review {
         cancel: &Cancellation,
         focused: impl Fn() -> bool,
     ) -> Outcome {
-        match self.0 {
+        let action = match &self.0 {
+            Ticket::Menu(_) => Code::Menu,
+            Ticket::Single(s) => action_code(&s.proposal),
+        };
+        emit(Event::Action {
+            action,
+            state: Code::Started,
+        });
+        let result = match self.0 {
             Ticket::Menu(m) => Outcome::Menu(m.execute(cancel, focused)),
             Ticket::Single(s) => async_io::block_on(async {
                 let started = Instant::now();
@@ -478,7 +519,17 @@ impl Review {
                     _ => Outcome::Unverified,
                 }
             }),
-        }
+        };
+        let state = match &result {
+            Outcome::Unverified | Outcome::Menu(menus::Outcome::Unverified) => Code::Unverified,
+            Outcome::Stopped
+            | Outcome::Menu(menus::Outcome::Stopped | menus::Outcome::StoppedBeforeCommand(_)) => {
+                Code::Stopped
+            }
+            _ => Code::Verified,
+        };
+        emit(Event::Action { action, state });
+        result
     }
     #[cfg(test)]
     pub(super) async fn run(self, guard: &impl Fn() -> bool) -> Outcome {

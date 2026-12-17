@@ -2448,6 +2448,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "tempfile",
  "waypilot-core",
  "waypilot-grounding",
  "waypilot-hyprland",
@@ -2459,8 +2460,10 @@ dependencies = [
 name = "waypilot-core"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "toml 0.8.23",
 ]

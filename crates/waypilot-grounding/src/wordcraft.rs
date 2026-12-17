@@ -182,6 +182,21 @@ pub(super) fn refine(
                 }
                 _ => false,
             };
+            if status && waypilot_core::diagnostics::enabled() {
+                use waypilot_core::diagnostics::{Code, Event, emit};
+                let confidence = read.iter().map(|w| w.conf / 100.).reduce(f32::min);
+                emit(Event::Crop {
+                    tokens: read.len(),
+                    confidence,
+                    state: if !recognized {
+                        Code::Malformed
+                    } else if confidence.is_some_and(|c| c < 0.85) {
+                        Code::LowConfidence
+                    } else {
+                        Code::Ready
+                    },
+                });
+            }
             if recognized && read.iter().all(|word| word.conf >= 85.) {
                 for word in &mut read {
                     word.left += f64::from(x);

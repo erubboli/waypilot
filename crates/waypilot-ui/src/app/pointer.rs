@@ -128,7 +128,15 @@ impl Panel {
         self.zoom.set_sensitive(false);
         self.zoom.set_visible(false);
     }
-    fn block_zoom(&mut self, reason: &str, goal: u16) {
+    fn block_zoom(&mut self, (code, reason): (waypilot_core::diagnostics::Code, &str), goal: u16) {
+        use waypilot_core::diagnostics::{Code, Event, emit};
+        if self.description.text() != reason {
+            emit(Event::Blocker { reason: code });
+            emit(Event::Review {
+                action: Code::Zoom,
+                state: Code::Blocked,
+            });
+        }
         self.clear();
         self.description.set_text(reason);
         self.zoom.set_label(&format!("Zoom to {goal}% unavailable"));
@@ -282,7 +290,10 @@ impl UiState {
         if !self.overlay.pin_to_monitor(&monitor.name) {
             if let Some(goal) = goal {
                 panel.block_zoom(
-                    "Cannot place the highlight on this monitor. Try again.",
+                    (
+                        waypilot_core::diagnostics::Code::Monitor,
+                        "Cannot place the highlight on this monitor. Try again.",
+                    ),
                     goal,
                 );
             } else {
@@ -296,7 +307,23 @@ impl UiState {
         // pointer-down and its release. A changed ticket still replaces it.
         if panel.review.as_ref() != Some(&review) {
             panel.clear();
-            panel.show(review, blocked);
+            use waypilot_core::diagnostics::{Code, Event, emit};
+            emit(Event::Review {
+                action: if review.task_only() {
+                    Code::Zoom
+                } else {
+                    Code::Press
+                },
+                state: if review.task_only() && blocked.is_some() {
+                    Code::Blocked
+                } else {
+                    Code::Prepared
+                },
+            });
+            if let Some((reason, _)) = blocked {
+                emit(Event::Blocker { reason });
+            }
+            panel.show(review, blocked.map(|(_, message)| message));
         }
     }
     pub(super) fn render_task_status(&self) {
@@ -401,7 +428,13 @@ fn pointer_modes_require_explicit_handoff_and_never_show_concurrent_providers() 
     let window = gtk4::Window::new();
     body.append(&drawer);
     window.set_child(Some(&body));
-    panel.block_zoom("Cannot verify the ribbon", 120);
+    panel.block_zoom(
+        (
+            waypilot_core::diagnostics::Code::UnverifiedControl,
+            "Cannot verify the ribbon",
+        ),
+        120,
+    );
     assert_eq!(
         panel.zoom.label().as_deref(),
         Some("Zoom to 120% unavailable")

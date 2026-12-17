@@ -6,6 +6,7 @@ use std::thread;
 use std::time::Duration;
 use waypilot_core::annotations::GuidancePlan;
 use waypilot_core::context::{LogicalRect, MonitorInfo, WindowInfo};
+use waypilot_core::diagnostics::{Code, Event, emit};
 use waypilot_core::policy::ShieldVerdict;
 use waypilot_core::session::{SessionCoordinator, SessionPhase};
 use waypilot_grounding::{
@@ -407,7 +408,18 @@ impl Runtime {
             drop(frame);
             cancel.check()?;
             if let Request::Codex(gate) = &mut provider {
-                let deadline = await_consent(tx, marked.png(), PreviewInfo::new(stamp, similar))?;
+                emit(Event::Consent {
+                    state: Code::Waiting,
+                });
+                let deadline = await_consent(tx, marked.png(), PreviewInfo::new(stamp, similar))
+                    .inspect_err(|_| {
+                        emit(Event::Consent {
+                            state: Code::Revoked,
+                        })
+                    })?;
+                emit(Event::Consent {
+                    state: Code::Approved,
+                });
                 cancel.check()?;
                 match deadline {
                     Some(until) => gate.grant_until("codex", until),
@@ -505,6 +517,13 @@ impl Runtime {
             // Let the compositor remove old reticles before acquiring pixels.
             thread::sleep(Duration::from_millis(35));
             cancel.check()?;
+            emit(Event::Window {
+                xwayland: window.xwayland,
+                width: window.bounds.width.round() as u32,
+                height: window.bounds.height.round() as u32,
+                scale: monitor.scale,
+                pointer,
+            });
             let request = LocalRequest::parse(&query);
             let label = if pointer {
                 request
@@ -530,6 +549,22 @@ impl Runtime {
                 inspect_live_cancellable(&window, &monitor, exclusion, cancel)?
             };
             cancel.check()?;
+            if waypilot_core::diagnostics::enabled() {
+                let mut matches = 0;
+                let best_confidence = snapshot
+                    .elements
+                    .iter()
+                    .filter(|item| item.text.as_untrusted().eq_ignore_ascii_case(label))
+                    .map(|item| {
+                        matches += 1;
+                        item.confidence
+                    })
+                    .reduce(f32::max);
+                emit(Event::Grounding {
+                    matches,
+                    best_confidence,
+                });
+            }
             let mut plan = build_grounded_guidance(label, &snapshot);
             if pointer && let LocalRequest::ZoomTo(percent) = request {
                 plan.summary = format!("Wordcraft · zoom to {percent}%");
@@ -568,7 +603,32 @@ impl Runtime {
         });
         thread::spawn(move || {
             if cancel.check().is_ok() {
-                let _ = tx.send(job(&cancel));
+                let start = std::time::Instant::now();
+                emit(Event::Worker {
+                    generation,
+                    state: Code::Started,
+                    elapsed_ms: 0,
+                });
+                let result = job(&cancel);
+                let state = if cancel.check().is_err() {
+                    Code::Cancelled
+                } else {
+                    match &result {
+                        Ok(_) => Code::Ended,
+                        Err(RuntimeError::Pointer(_)) => Code::Failed,
+                        Err(RuntimeError::Inference(_)) => Code::Inference,
+                        Err(RuntimeError::Grounding(_)) => Code::Capture,
+                        Err(RuntimeError::Unchanged) => Code::Unchanged,
+                        Err(RuntimeError::UnsupportedTask(_)) => Code::Unsupported,
+                        Err(RuntimeError::WorkerExited) => Code::Worker,
+                    }
+                };
+                emit(Event::Worker {
+                    generation,
+                    state,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                });
+                let _ = tx.send(result);
             }
         });
     }

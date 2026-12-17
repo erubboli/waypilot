@@ -5,6 +5,7 @@ use std::{
     rc::Rc,
     sync::mpsc::{self, Receiver, TryRecvError},
 };
+use waypilot_core::diagnostics::{Code, Event as Trace, emit};
 use waypilot_core::{annotations::Annotation, worker::Cancellation};
 use waypilot_runtime::agent::{Report, Review, Task};
 
@@ -103,6 +104,10 @@ impl UiState {
                 || j.cancel.check().is_err()
                 || matches!(&j.phase,Phase::Awaiting(r) if r.expired())
         }) {
+            emit(Trace::Review {
+                action: Code::Group,
+                state: Code::Interrupted,
+            });
             panel.cancel();
             self.session.end_navigation();
             self.status_notice =
@@ -152,6 +157,14 @@ impl UiState {
         let result = match job.events.try_recv() {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
+                emit(Trace::Review {
+                    action: Code::Group,
+                    state: if matches!(job.phase, Phase::Awaiting(_)) {
+                        Code::Expired
+                    } else {
+                        Code::Interrupted
+                    },
+                });
                 Some("Task expired or interrupted. No automatic retry.".into())
             }
             Ok(Event::Prepared(Ok(review))) => {
@@ -164,11 +177,21 @@ impl UiState {
                         "Focused app (not verified as the share): {} · {}\n{list}\nOnly these changes · 10 seconds maximum · Esc stops",
                         target.window.app_id,target.window.title
                     ));
+                    emit(Trace::Review {
+                        action: Code::Group,
+                        state: Code::Prepared,
+                    });
                     job.phase = Phase::Awaiting(review);
                     None
                 }
             }
-            Ok(Event::Prepared(Err(reason))) => Some(reason.into()),
+            Ok(Event::Prepared(Err(reason))) => {
+                emit(Trace::Review {
+                    action: Code::Group,
+                    state: Code::Blocked,
+                });
+                Some(reason.into())
+            }
             Ok(Event::Progress(change)) => {
                 panel
                     .detail

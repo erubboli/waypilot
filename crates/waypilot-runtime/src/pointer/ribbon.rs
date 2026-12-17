@@ -1,6 +1,7 @@
 //! Wordcraft's English ribbon. A label in the document is not a tab. The only
 //! batch task is a fixed display change, not an interpreter for model output.
 use super::{LocalLookup, LogicalRect, same_label_bounds};
+use waypilot_core::diagnostics::{Code, Event, emit};
 use waypilot_grounding::{GroundedElement, GroundingSnapshot};
 #[cfg(test)]
 mod tests;
@@ -35,15 +36,28 @@ fn status(s: &GroundingSnapshot, right: f64, bottom: f64) -> Option<u16> {
             && (0.0..=36.).contains(&(bottom - y))
             && e.text.as_untrusted().contains('%')
     });
-    let e = candidates.next()?;
-    if candidates.next().is_some() || !confident(e) {
-        return None;
-    }
-    let digits = e.text.as_untrusted().trim().strip_suffix('%')?;
-    if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
+    let first = candidates.next();
+    let count = usize::from(first.is_some()) + candidates.count();
+    let result = first.filter(|e| count == 1 && confident(e)).and_then(|e| {
+        let digits = e.text.as_untrusted().trim().strip_suffix('%')?;
+        if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok()
+    });
+    let state = match first {
+        None => Code::MissingTarget,
+        Some(_) if count > 1 => Code::Ambiguous,
+        Some(e) if !confident(e) => Code::LowConfidence,
+        Some(_) if result.is_none() => Code::Malformed,
+        _ => Code::Verified,
+    };
+    emit(Event::Readout {
+        candidates: count,
+        confidence: first.map(|e| e.confidence),
+        state,
+    });
+    result
 }
 fn zoom_button(s: &GroundingSnapshot, tab: LogicalRect) -> Option<LogicalRect> {
     let plus = exact(s, "Zoom In")?;
@@ -153,18 +167,24 @@ impl Ribbon {
     pub(super) fn zoom_visible(self) -> bool {
         self.zoom_in.is_some()
     }
-    pub(super) fn zoom_blocker(self, goal: u16) -> &'static str {
+    pub(super) fn zoom_blocker(self, goal: u16) -> (Code, &'static str) {
         match self.percent {
-            Some(current) if current == goal => {
-                "Wordcraft is already at the requested zoom. No action needed."
-            }
-            Some(current) if current > goal => {
-                "The current zoom is higher than requested. This task only increases zoom."
-            }
-            Some(_) => "Start at 100%, 110%, 120%, 130% or 140%, then locate View again.",
-            None => {
-                "Cannot read the zoom percentage. Uncover the bottom-right status bar and locate View again."
-            }
+            Some(current) if current == goal => (
+                Code::AtGoal,
+                "Wordcraft is already at the requested zoom. No action needed.",
+            ),
+            Some(current) if current > goal => (
+                Code::AboveGoal,
+                "The current zoom is higher than requested. This task only increases zoom.",
+            ),
+            Some(_) => (
+                Code::UnexpectedState,
+                "Start at 100%, 110%, 120%, 130% or 140%, then locate View again.",
+            ),
+            None => (
+                Code::MissingReadout,
+                "Cannot verify the bottom-right zoom percentage. Check the status bar and review again.",
+            ),
         }
     }
     pub(super) fn start(self, goal: u16) -> Option<u16> {
@@ -201,6 +221,16 @@ pub(super) fn run(
         let Some(open) = gesture(state, Step::View) else {
             return false;
         };
+        emit(Event::Action {
+            action: Code::View,
+            state: if open.zoom_in.is_none() {
+                Code::MissingTarget
+            } else if open.percent != Some(start) || !same_label_bounds(state.tab, open.tab) {
+                Code::Changed
+            } else {
+                Code::Verified
+            },
+        });
         if !same_label_bounds(state.tab, open.tab)
             || open.percent != Some(start)
             || open.zoom_in.is_none()
@@ -214,6 +244,16 @@ pub(super) fn run(
         let Some(next) = gesture(state, Step::Increase) else {
             return false;
         };
+        emit(Event::Action {
+            action: Code::Increase,
+            state: if next.percent == Some(expected) {
+                Code::Verified
+            } else if next.percent == state.percent {
+                Code::Unchanged
+            } else {
+                Code::UnexpectedState
+            },
+        });
         if next.percent != Some(expected)
             || !locked.unchanged(Ribbon {
                 percent: locked.percent,
