@@ -122,11 +122,20 @@ impl UiState {
             && self.targets.search.is_none()
             && !self.session.watching();
         let panel = &mut self.targets.agent;
-        if panel.job.as_ref().is_some_and(|j| {
-            Some(&j.task) != task.as_ref()
-                || j.cancel.check().is_err()
-                || matches!(&j.phase,Phase::Awaiting(r) if r.expired())
+        if let Some(reason) = panel.job.as_ref().and_then(|j| {
+            if self.context_stale {
+                Some(Code::DesktopEvent)
+            } else if j.cancel.check().is_err() {
+                Some(Code::Cancelled)
+            } else if Some(&j.task) != task.as_ref() {
+                Some(Code::ScopeMismatch)
+            } else if matches!(&j.phase,Phase::Awaiting(r) if r.expired()) {
+                Some(Code::Expired)
+            } else {
+                None
+            }
         }) {
+            emit(Trace::Blocker { reason });
             emit(Trace::Review {
                 action: if panel.job.as_ref().is_some_and(|j| j.task.visual()) {
                     Code::Click
@@ -137,8 +146,19 @@ impl UiState {
             });
             panel.cancel();
             self.session.end_navigation();
-            self.status_notice =
-                Some("Task expired or interrupted. Check the app before continuing.".into());
+            self.status_notice = Some(
+                match reason {
+                    Code::DesktopEvent => {
+                        "Desktop changed during execution. Check the app before continuing."
+                    }
+                    Code::ScopeMismatch => {
+                        "The approved target or request changed. Check the app before continuing."
+                    }
+                    Code::Expired => "Approval expired. Review the task again.",
+                    _ => "Task interrupted. Check the app before continuing.",
+                }
+                .into(),
+            );
         }
         let busy = panel.busy();
         let visual = task.as_ref().is_some_and(Task::visual);

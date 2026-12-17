@@ -88,6 +88,12 @@ pub enum Code {
     Cursor,
     CursorUnavailable,
     DesktopEvent,
+    TargetTitle,
+    BackgroundTitle,
+    UnknownTitle,
+    LayoutChange,
+    VerifySource,
+    ContextChanged,
     HudKey,
     ScopeMismatch,
     GuardNotReady,
@@ -113,6 +119,9 @@ pub enum Code {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
+    Desktop {
+        reason: Code,
+    },
     Hud {
         control: Hud,
     },
