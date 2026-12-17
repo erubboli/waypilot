@@ -363,6 +363,17 @@ impl UiState {
         let Some(panel) = &s.pointer else {
             return;
         };
+        use super::{Hud, trace_button};
+        for (button, control) in [
+            (&panel.provider, Hud::Provider),
+            (&panel.switch, Hud::PointerMode),
+            (&panel.click, Hud::ApproveClick),
+            (&panel.zoom, Hud::ApproveZoom),
+            (&panel.up, Hud::WheelUp),
+            (&panel.down, Hud::WheelDown),
+        ] {
+            trace_button(button, control);
+        }
         let weak = Rc::downgrade(state);
         panel.provider.connect_clicked(move |_| {
             if let Some(st) = weak.upgrade() {

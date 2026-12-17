@@ -1,5 +1,7 @@
-//! Opt-in local diagnostics. No event accepts text, paths, observations or bytes.
+//! Opt-in local diagnostics. Only a submitted HUD question may carry text.
 //! Serialization and filesystem I/O run off the input and GTK threads.
+mod input;
+pub use input::{Hud, Route, hud, submitted};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -103,9 +105,19 @@ pub enum Code {
     MissingReadout,
     Waiting,
 }
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
+    Hud {
+        control: Hud,
+    },
+    Question {
+        route: Route,
+        text: Option<input::Text>,
+    },
+    Scan {
+        entry_nonempty: bool,
+    },
     Session {
         state: Code,
     },
@@ -345,8 +357,8 @@ fn read_log(dir: &Path, follow: bool, out: &mut impl Write) -> io::Result<()> {
                 }
                 loop {
                     use std::io::Read;
-                    let n = reader.by_ref().take(1024).read_until(b'\n', &mut line)?;
-                    if line.len() > 1024 {
+                    let n = reader.by_ref().take(2048).read_until(b'\n', &mut line)?;
+                    if line.len() > 2048 {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
                     if n == 0 {

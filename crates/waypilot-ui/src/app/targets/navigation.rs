@@ -269,6 +269,9 @@ impl UiState {
     }
     pub(super) fn connect_navigation(state: &Rc<RefCell<Self>>) {
         let s = state.borrow();
+        use super::super::{Hud, trace_button};
+        trace_button(&s.targets.nav.skip, Hud::SkipControl);
+        trace_button(&s.targets.nav.approve, Hud::ApproveControl);
         let weak = Rc::downgrade(state);
         s.targets.nav.skip.connect_clicked(move |_| {
             if let Some(st) = weak.upgrade() {

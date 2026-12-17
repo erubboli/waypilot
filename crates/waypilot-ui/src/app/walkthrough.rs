@@ -171,6 +171,12 @@ impl UiState {
 
     pub(super) fn connect_walkthrough(state: &Rc<RefCell<Self>>) {
         let s = state.borrow();
+        use super::{Hud, trace_button};
+        trace_button(&s.walkthrough.proceed, Hud::Continue);
+        trace_button(&s.walkthrough.stuck, Hud::Stuck);
+        trace_button(&s.walkthrough.watch, Hud::WatchOnce);
+        trace_button(&s.dock.watch, Hud::WatchOnce);
+        trace_button(&s.walkthrough.done, Hud::Done);
         for (button, feedback) in [
             (&s.walkthrough.proceed, Feedback::Continue),
             (&s.walkthrough.stuck, Feedback::Stuck),

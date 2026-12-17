@@ -139,7 +139,46 @@ impl UiState {
             && self.session.state().loaded_screenshot_path.is_none()
             && !self.share.running()
     }
+    pub(super) fn trace_submission(&self, query: &str, scan: bool) {
+        use super::{Route, diagnostics};
+        if !diagnostics::enabled() {
+            return;
+        }
+        let active = matches!(self.share, Share::Active(..));
+        let allowed = !self.context_stale
+            && !matches!(
+                self.session.state().phase,
+                SessionPhase::ShieldPaused { .. }
+            )
+            && self
+                .context
+                .active_window
+                .iter()
+                .chain(self.selected_window().iter())
+                .all(|win| self.shield.evaluate_window(win).is_allowed());
+        let route = if !allowed || matches!(self.share, Share::Selecting(_) | Share::Closing) {
+            Route::Unavailable
+        } else if !scan && self.needs_ai_share() {
+            Route::SharePicker
+        } else if active && !scan && self.codex {
+            Route::ChatGptPreview
+        } else if active && !scan && self.ollama_model.is_some() {
+            Route::Ollama
+        } else if active {
+            Route::SharedOcr
+        } else if self.force_demo {
+            Route::Demo
+        } else if self.session.state().loaded_screenshot_path.is_some() {
+            Route::Screenshot
+        } else if self.pointer_enabled() {
+            Route::LocalPointer
+        } else {
+            Route::LocalOcr
+        };
+        diagnostics::submitted(route, query, allowed);
+    }
     pub(super) fn submit(state: &Rc<RefCell<Self>>, query: &str) {
+        state.borrow().trace_submission(query, false);
         if state.borrow().needs_ai_share() {
             Self::toggle_share(state);
             return;

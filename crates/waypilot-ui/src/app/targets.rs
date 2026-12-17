@@ -225,6 +225,9 @@ impl UiState {
         Self::connect_navigation(state);
         Self::connect_agent(state);
         let panel = &state.borrow().targets;
+        use super::{Hud, trace_button};
+        trace_button(&panel.find, Hud::Lookup);
+        trace_button(&panel.scroll, Hud::Scroll);
         for (button, scrolling) in [(&panel.find, false), (&panel.scroll, true)] {
             let weak = Rc::downgrade(state);
             button.connect_clicked(move |_| {

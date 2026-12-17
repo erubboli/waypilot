@@ -45,7 +45,7 @@ enum Commands {
     },
     /// Launch the floating GTK4 layer-shell command HUD and click-through reticle overlay.
     Gui {
-        /// Record bounded local metadata for this run. Replaces the previous debug session.
+        /// Log HUD actions and submitted questions locally. Avoid secrets. Replaces the previous debug session.
         #[arg(long)]
         debug: bool,
         /// Use synthetic offline desktop fixture instead of live Hyprland window capture.
@@ -64,7 +64,7 @@ enum Commands {
         #[arg(long, alias = "scan")]
         show_demo_overlay: bool,
     },
-    /// Show private diagnostic metadata from gui --debug as JSON lines.
+    /// Show the private gui --debug trace, including submitted questions, as JSON lines.
     Logs {
         /// Keep following the current and subsequent debug sessions.
         #[arg(long, conflicts_with = "last_session")]
@@ -201,7 +201,9 @@ fn main() -> ExitCode {
             let log = if debug {
                 match waypilot_core::diagnostics::start() {
                     Ok(session) => {
-                        eprintln!("Local diagnostics enabled. Use waypilot logs --follow.");
+                        eprintln!(
+                            "Debug: HUD actions and submitted questions are logged locally. Do not enter secrets. Use waypilot logs --follow."
+                        );
                         Some(session)
                     }
                     Err(err) => {

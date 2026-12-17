@@ -106,6 +106,7 @@ pub(super) fn install(state: &Rc<RefCell<UiState>>) {
     panel.append(&status);
     let state = Rc::downgrade(state);
     let stop = Rc::new(RefCell::new(None::<oneshot::Sender<()>>));
+    super::trace_button(&toggle, super::Hud::Shortcuts);
     toggle.connect_clicked(move |button| {
         if let Some(sender) = stop.borrow_mut().take() {
             button.set_sensitive(false);

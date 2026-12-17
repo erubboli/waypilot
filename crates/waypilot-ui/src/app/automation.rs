@@ -164,6 +164,11 @@ impl UiState {
 
     pub(super) fn connect_automation(state: &Rc<RefCell<Self>>) {
         let s = state.borrow();
+        use super::{Hud, trace_button};
+        trace_button(&s.auto.assist, Hud::Assisted);
+        trace_button(&s.auto.offer, Hud::Continuous);
+        trace_button(&s.auto.allow, Hud::AllowContinuous);
+        trace_button(&s.auto.stop, Hud::StopAuto);
         for (button, mode) in [
             (&s.auto.assist, Mode::Assisted),
             (&s.auto.allow, Mode::Continuous),
