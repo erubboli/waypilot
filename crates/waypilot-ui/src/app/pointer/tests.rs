@@ -81,9 +81,14 @@ fn zoom_prompt_reaches_a_visible_run_button_then_reports_refusal() {
             let log = std::fs::read_to_string("/run/fixture/state/waypilot/diagnostics/last.jsonl")
                 .unwrap();
             assert!(log.contains(expected), "{log}");
+            assert!(log.contains("\"control\":\"enter\""));
+            assert!(log.contains("\"route\":\"local_pointer\""));
+            assert!(log.contains("\"text\":\"increase zoom to 150%\""));
+            if expected.contains("unavailable") {
+                assert!(log.contains("\"control\":\"approve_zoom\""));
+            }
             for private in [
-                "increase zoom",
-                "150%",
+                "unsubmitted draft",
                 "test - WordCraft",
                 "ai.storyteller",
                 "gesture_queued",
@@ -92,6 +97,7 @@ fn zoom_prompt_reaches_a_visible_run_button_then_reports_refusal() {
             }
         }
     };
+    entry.set_text("unsubmitted draft");
     entry.set_text("increase zoom to 150%");
     entry.emit_activate();
     wait_until(|| run.is_mapped());

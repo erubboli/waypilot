@@ -303,6 +303,11 @@ impl UiState {
     }
     pub(super) fn connect_agent(state: &Rc<RefCell<Self>>) {
         let panel = &state.borrow().targets.agent;
+        use super::super::{Hud, hud, trace_button};
+        trace_button(&panel.prepare, Hud::PrepareTask);
+        trace_button(&panel.stop, Hud::CancelTask);
+        trace_button(&panel.approve, Hud::ApproveTask);
+        panel.watch.connect_activate(|_| hud(Hud::WatchAfterClick));
         let weak = Rc::downgrade(state);
         panel.prepare.connect_clicked(move |_| {
             let Some(st) = weak.upgrade() else { return };

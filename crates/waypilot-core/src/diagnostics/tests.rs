@@ -1,4 +1,41 @@
+use super::input::question;
 use super::*;
+
+#[test]
+fn hud_question_is_bounded_and_redacted_before_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let (sink, worker) = writer(&path).unwrap();
+    sink.emit(Event::Hud {
+        control: Hud::Enter,
+    });
+    let goal = "increase zoom to 150% · 東京";
+    sink.emit(question(Route::LocalPointer, goal, true));
+    for (q, allowed) in [
+        ("hidden text", false),
+        ("my password is hunter2", true),
+        ("paste sk-12345678", true),
+        ("api_key=example", true),
+        ("a\nb", true),
+        ("hello@example.org", true),
+    ] {
+        sink.emit(question(Route::ChatGptPreview, q, allowed));
+    }
+    sink.emit(question(Route::Ollama, &"a ".repeat(4096), true));
+    drop(sink);
+    worker.join().unwrap().unwrap();
+    let mut out = vec![];
+    read_log(&path, false, &mut out).unwrap();
+    let log = String::from_utf8(out).unwrap();
+    assert_eq!(log, fs::read_to_string(path.join(NAME)).unwrap());
+    let rows: Vec<serde_json::Value> = log
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows[0]["control"], "enter");
+    assert_eq!(rows[1]["text"], goal);
+    assert!(rows[2..].iter().all(|r| r["text"].is_null()));
+}
 
 #[test]
 fn timed_action_events_round_trip_and_stop_at_the_limit() {

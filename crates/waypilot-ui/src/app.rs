@@ -18,8 +18,13 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use waypilot_core::context::{DesktopContext, LogicalRect, MonitorInfo, WindowInfo};
 use waypilot_core::demo::{synthetic_desktop_context, synthetic_guidance_plan};
+use waypilot_core::diagnostics::{self, Hud, Route, hud};
 use waypilot_core::policy::SensitiveShield;
 use waypilot_core::session::SessionPhase;
+
+fn trace_button(button: &impl IsA<gtk4::Button>, control: Hud) {
+    button.connect_clicked(move |_| hud(control));
+}
 use waypilot_core::theme::OmarchyTheme;
 use waypilot_hyprland::ipc::query_live_desktop_context;
 use waypilot_runtime::{Resume, Runtime};
@@ -730,7 +735,11 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     let status_dot = gtk4::Label::new(Some("●"));
     status_dot.add_css_class("wp-dot-idle");
 
-    let wordmark = gtk4::Label::new(Some("WAYPILOT"));
+    let wordmark = gtk4::Label::new(Some(if diagnostics::enabled() {
+        "DEBUG · logs questions"
+    } else {
+        "WAYPILOT"
+    }));
     wordmark.add_css_class("wp-wordmark");
 
     let phase_chip = gtk4::Label::new(Some("READY"));
@@ -1005,6 +1014,23 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     state.borrow_mut().check_shield();
     state.borrow_mut().sync_widgets();
     let st = Rc::clone(&state);
+    for (button, control) in [
+        (&pause_btn, Hud::PauseResume),
+        (&retake, Hud::Retake),
+        (&cloud_consent, Hud::CloudConsent),
+        (&target_btn, Hud::CycleTarget),
+        (&locate_btn, Hud::Primary),
+        (&stop_btn, Hud::Stop),
+        (&prev_btn, Hud::Previous),
+        (&next_btn, Hud::Next),
+        (&clear_ann_btn, Hud::Clear),
+        (&help_btn, Hud::Help),
+        (&clear_shot_btn, Hud::ClearScreenshot),
+        (&shot_btn, Hud::LoadScreenshot),
+        (&quit_btn, Hud::Quit),
+    ] {
+        trace_button(button, control);
+    }
     pause_btn.connect_clicked(move |_| st.borrow_mut().toggle_pause());
     let shutdown = Rc::clone(&state);
     app.connect_shutdown(move |_| {
@@ -1013,7 +1039,14 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
         s.session.emergency_stop();
     });
     let st = Rc::clone(&state);
-    share_btn.connect_clicked(move |_| UiState::toggle_share(&st));
+    share_btn.connect_clicked(move |_| {
+        hud(match st.borrow().share {
+            Share::Active(..) => Hud::StopSharing,
+            Share::Selecting(_) => Hud::CancelPicker,
+            _ => Hud::Share,
+        });
+        UiState::toggle_share(&st);
+    });
     let st = Rc::clone(&state);
     retake.connect_clicked(move |_| {
         let mut s = st.borrow_mut();
@@ -1060,6 +1093,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     {
         let st = Rc::clone(&state);
         entry.connect_activate(move |e| {
+            hud(Hud::Enter);
             let text = e.text();
             UiState::submit(&st, &text);
         });
@@ -1067,6 +1101,10 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
     {
         let st = Rc::clone(&state);
         scan_btn.connect_clicked(move |_| {
+            hud(Hud::ScanUi);
+            diagnostics::emit(diagnostics::Event::Scan {
+                entry_nonempty: !st.borrow().entry.text().is_empty(),
+            });
             st.borrow_mut().execute_grounded_query("");
         });
     }
@@ -1181,6 +1219,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
                 return glib::Propagation::Stop;
             }
             if ctrl && (key == gdk::Key::d || key == gdk::Key::D) {
+                hud(Hud::ScanShortcut);
                 let mut s = st.borrow_mut();
                 if s.session.state().active_plan.is_some() {
                     s.session.clear_annotations();
@@ -1188,6 +1227,7 @@ fn build_ui(app: &gtk4::Application, options: GuiLaunchOptions) -> Rc<RefCell<Ui
                     s.sync_widgets();
                 } else {
                     let q = entry_ref.text();
+                    s.trace_submission(&q, true);
                     s.execute_grounded_query(&q);
                 }
                 return glib::Propagation::Stop;

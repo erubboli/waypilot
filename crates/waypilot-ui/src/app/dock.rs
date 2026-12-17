@@ -252,6 +252,9 @@ impl Controls {
 
 pub(super) fn connect(state: &Rc<RefCell<UiState>>, window: &gtk4::ApplicationWindow) {
     let s = state.borrow();
+    use super::{Hud, trace_button};
+    trace_button(&s.dock.tuck, Hud::TuckRestore);
+    trace_button(&s.dock.move_btn, Hud::Move);
     for (button, move_only) in [(&s.dock.tuck, false), (&s.dock.move_btn, true)] {
         let weak = Rc::downgrade(state);
         button.connect_clicked(move |_| {
