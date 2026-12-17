@@ -1,0 +1,300 @@
+//! A provider can suggest desired states, never supply an executable ticket.
+//! Resolve the entire scope against the named foreground app before approval.
+use super::{LocalLookup, Mode, Runtime, controls};
+use controls::{Observation, Outcome};
+use std::time::{Duration, Instant};
+use waypilot_core::{
+    annotations::{Annotation, AnnotationKind},
+    context::DesktopContext,
+    session::SessionPhase,
+    snapshot::Proposal,
+    worker::Cancellation,
+};
+
+#[cfg(test)]
+mod tests;
+
+const LIMIT: usize = 3;
+#[derive(Clone, PartialEq)]
+pub struct Task {
+    generation: u64,
+    step: usize,
+    goal: String,
+    target: LocalLookup,
+    changes: Vec<(String, Proposal)>,
+}
+
+impl Runtime {
+    pub fn suggested_task(&self, ctx: &DesktopContext, goal: &str) -> Option<Task> {
+        if self.mode() != Mode::Manual
+            || self.watching()
+            || self.goal() != Some(goal)
+            || self.state.phase != SessionPhase::Guiding
+        {
+            return None;
+        }
+        let steps = &self.state.active_plan.as_ref()?.steps;
+        if !(1..=LIMIT).contains(&steps.len()) {
+            return None;
+        }
+        let mut changes: Vec<(String, Proposal)> = Vec::new();
+        for step in steps {
+            let mark = step.snapshot_target.as_ref()?;
+            let label = mark.label.as_ref()?;
+            let proposal = mark.proposal.as_ref()?;
+            if !matches!(proposal, Proposal::SetChecked(_) | Proposal::Select)
+                || !controls::allowed_control(label, proposal)
+                || changes
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(label))
+            {
+                return None;
+            }
+            changes.push((label.clone(), proposal.clone()));
+        }
+        let target = LocalLookup::new(ctx, &changes[0].0)?;
+        // Never truncate or allow the app to add lines to the approval card.
+        if !displayable(&target.window.app_id, 96) || !displayable(&target.window.title, 160) {
+            return None;
+        }
+        Some(Task {
+            generation: self.state.generation(),
+            step: self.state.current_step_idx,
+            goal: goal.into(),
+            target,
+            changes,
+        })
+    }
+}
+
+impl Runtime {
+    /// Consume the exact review once. The cancellation token is shared with
+    /// session revocation; neither a provider response nor a preview starts work.
+    pub fn approve_task(
+        &mut self,
+        ctx: &DesktopContext,
+        goal: &str,
+        review: Review,
+        cancel: Cancellation,
+    ) -> Option<Approved> {
+        if review.expired()
+            || self.suggested_task(ctx, goal).as_ref() != Some(review.task.as_ref())
+            || !self.begin_navigation(cancel.clone())
+        {
+            return None;
+        }
+        Some(Approved { review, cancel })
+    }
+}
+pub struct Approved {
+    review: Review,
+    cancel: Cancellation,
+}
+impl Approved {
+    pub fn target(&self) -> &LocalLookup {
+        self.review.task.target()
+    }
+    pub fn run(self, focused: impl Fn() -> bool, progress: impl FnMut(&str)) -> Report {
+        self.review.run(&self.cancel, focused, progress)
+    }
+}
+
+fn displayable(text: &str, limit: usize) -> bool {
+    text.chars().count() <= limit
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+}
+
+// Never accept a model-supplied option, fuzzy match, or numeric substring.
+fn option<'a>(goal: &str, choices: &[&'a str]) -> Option<&'a str> {
+    let goal = goal.to_ascii_lowercase();
+    let boundary =
+        |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | ',' | '%' | '+' | '-' | '/');
+    let mut found = choices.iter().copied().filter(|name| {
+        !name.is_empty()
+            && goal
+                .match_indices(&name.to_ascii_lowercase())
+                .any(|(i, matched)| {
+                    goal[..i].chars().next_back().is_none_or(boundary)
+                        && goal[i + matched.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(boundary)
+                })
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+struct Change {
+    ticket: controls::Review,
+    value: Option<String>,
+    description: String,
+}
+
+pub struct Review {
+    task: Box<Task>,
+    started: Instant,
+    changes: Vec<Change>,
+}
+impl Task {
+    pub fn target(&self) -> &LocalLookup {
+        &self.target
+    }
+    pub fn review(
+        &self,
+        cancel: &Cancellation,
+        focused: impl Fn() -> bool,
+    ) -> Result<Review, &'static str> {
+        let started = Instant::now();
+        let mut changes = Vec::new();
+        for (label, proposal) in &self.changes {
+            if cancel.check().is_err() || !focused() {
+                return Err("Window changed. Nothing sent.");
+            }
+            let ticket=controls::review(&self.target.window,&self.target.monitor,label,proposal,cancel)
+                .ok_or("Cannot verify every requested change. Check for missing, disabled or already-set controls.")?;
+            let (value, description) = match proposal {
+                Proposal::SetChecked(want) => (
+                    None,
+                    format!("{} {label}", if *want { "Check" } else { "Uncheck" }),
+                ),
+                Proposal::Select => {
+                    let mut choices = ticket.options();
+                    let from = ticket.current_choice().ok_or("Unknown selection")?;
+                    choices.push(from);
+                    let value = option(&self.goal, &choices).filter(|v| *v != from).ok_or(
+                        "Include one exact new option or review the selection separately.",
+                    )?;
+                    if !displayable(from, 64) || !displayable(value, 64) {
+                        return Err("Cannot safely display this option.");
+                    }
+                    (Some(value.to_owned()), format!("{label}: {from} → {value}"))
+                }
+                _ => return Err("This operation needs individual review."),
+            };
+            changes.push(Change {
+                ticket,
+                value,
+                description,
+            });
+        }
+        if !focused() || cancel.check().is_err() {
+            return Err("Window changed. Nothing sent.");
+        }
+        Ok(Review {
+            task: Box::new(self.clone()),
+            started,
+            changes,
+        })
+    }
+}
+impl Review {
+    pub fn descriptions(&self) -> impl Iterator<Item = &str> {
+        self.changes.iter().map(|c| c.description.as_str())
+    }
+    pub fn expired(&self) -> bool {
+        self.started.elapsed() >= Duration::from_secs(18)
+    }
+    pub fn annotations(&self) -> impl Iterator<Item = Annotation> + '_ {
+        self.changes.iter().enumerate().map(|(i, c)| Annotation {
+            id: format!("task-{i}"),
+            label: c.description.clone(),
+            kind: AnnotationKind::ActionPreview,
+            confidence: 1.,
+            target_bounds: c.ticket.bounds(),
+        })
+    }
+    fn run(
+        self,
+        cancel: &Cancellation,
+        focused: impl Fn() -> bool,
+        mut progress: impl FnMut(&str),
+    ) -> Report {
+        let start = Instant::now();
+        let guard = || {
+            cancel.check().is_ok()
+                && !self.expired()
+                && focused()
+                && !self.expired()
+                && start.elapsed() < Duration::from_secs(10)
+                && cancel.check().is_ok()
+        };
+        drive(
+            self.changes.len(),
+            guard,
+            |i| {
+                let change = &self.changes[i];
+                match change
+                    .ticket
+                    .observe_change(change.value.as_deref(), cancel)
+                {
+                    Observation::Ready(fresh) => Observation::Ready((i, fresh)),
+                    Observation::Satisfied => Observation::Satisfied,
+                    Observation::Unknown => Observation::Unknown,
+                }
+            },
+            |(i, ticket)| {
+                let change = &self.changes[i];
+                progress(&change.description);
+                match &change.value {
+                    Some(value) => ticket.choose(value, cancel, guard) == Outcome::Selected,
+                    None => matches!(ticket.execute(cancel, guard), Outcome::Checked(_)),
+                }
+            },
+        )
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Report {
+    Verified { changes: usize, actions: usize },
+    Stopped { actions: usize },
+}
+
+// Recompute remaining work after every transition. A dependency can satisfy a
+// later change, but a reverted effect or uncertain dispatch must never replay.
+fn drive<T>(
+    count: usize,
+    guard: impl Fn() -> bool,
+    mut observe: impl FnMut(usize) -> Observation<T>,
+    mut apply: impl FnMut(T) -> bool,
+) -> Report {
+    let mut actions = 0;
+    let mut satisfied = [false; LIMIT];
+    if !(1..=LIMIT).contains(&count) {
+        return Report::Stopped { actions };
+    }
+    loop {
+        let mut next = None;
+        for (i, done) in satisfied.iter_mut().enumerate().take(count) {
+            if !guard() {
+                return Report::Stopped { actions };
+            }
+            match observe(i) {
+                Observation::Satisfied => *done = true,
+                Observation::Ready(ticket) if !*done => {
+                    if next.is_none() {
+                        next = Some((i, ticket));
+                    }
+                }
+                _ => return Report::Stopped { actions },
+            }
+        }
+        if !guard() {
+            return Report::Stopped { actions };
+        }
+        let Some((i, ticket)) = next else {
+            return Report::Verified {
+                changes: count,
+                actions,
+            };
+        };
+        actions += 1;
+        if !apply(ticket) {
+            return Report::Stopped { actions };
+        }
+        satisfied[i] = true;
+    }
+}

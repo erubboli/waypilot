@@ -125,6 +125,16 @@ Click **Tuck** (`Ctrl+M`) to shrink the HUD to a strip in the opposite right cor
 
 On Wayland layer-shell, **Move** (`Ctrl+Shift+M`) cycles between top center, bottom center, top right and bottom right. While tucked it switches between the two right corners. The shortcuts work when Waypilot has keyboard focus.
 
+## Do it for me: review a group of display changes
+
+In **Manual** mode, share a trusted native Wayland application and ask ChatGPT or Ollama for a change, for example “Wrap long lines and switch the theme to Dark.” Keep the relevant controls visible. For a dropdown or list, include the exact new option in the question. The model identifies the controls, not the option index or any desktop coordinates.
+
+Guidance is the default. **Do it for me · review changes** appears when the entire answer consists of one to three supported, marked display checkbox or selection changes and the foreground app is eligible for native accessibility. Click it to check the controls locally. **Check the name and title of the foreground window**, which can differ from the portal share. Compare the amber targets and the list with what you asked for. Choose **Guide me instead** to decline or **Approve listed changes once** to run them.
+
+Waypilot checks every control again between actions. It skips changes already satisfied by an earlier action and stops if a result is unclear, a control moves, focus changes, or an effect is reversed. Reviews expire after 18 seconds; execution has at most 10 seconds. Move the pointer, press Esc in the HUD or use `waypilot stop` to interrupt. Completed changes are not rolled back. The local loop sends no further frames. **Continue** requests a fresh model assessment under the usual sharing rules and cannot reuse approval.
+
+This path requires AT-SPI. XWayland, custom-drawn widgets without accessibility support, hidden controls, and plans involving typing, buttons or menus are not eligible for grouped approval. Existing individual reviews remain separate.
+
 ## Find the suggested control
 
 For both ChatGPT and Ollama, the HUD highlights the current step on a **snapshot**, not live video. Teal outlines a label found by OCR. Amber outlines a model estimate. Previous and Next change the highlight without another upload. A step without a validated target has no picture.

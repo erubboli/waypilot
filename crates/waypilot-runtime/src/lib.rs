@@ -41,6 +41,7 @@ impl From<waypilot_core::worker::WorkerError> for RuntimeError {
     }
 }
 
+pub mod agent;
 mod automation;
 use automation::Automation;
 pub use automation::Mode;

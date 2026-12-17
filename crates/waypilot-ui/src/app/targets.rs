@@ -1,3 +1,4 @@
+mod agent;
 mod navigation;
 use super::{SessionPhase, Share, UiState, query_live_desktop_context, truncate_str};
 use gtk4::{gdk, gio, glib, prelude::*};
@@ -13,6 +14,7 @@ pub(super) struct TargetPanel {
     scroll: gtk4::Button,
     step: Option<(u64, usize, bool)>,
     search: Option<Search>,
+    agent: agent::Panel,
     nav: navigation::Controls,
 }
 
@@ -42,6 +44,7 @@ impl TargetPanel {
         let find = gtk4::Button::new();
         find.set_visible(false);
         find.set_tooltip_text(Some("Check the named app locally. This never identifies the portal window. An action needs separate approval."));
+        let agent = agent::Panel::new(parent);
         parent.append(&picture);
         let scroll = gtk4::Button::new();
         scroll.set_visible(false);
@@ -53,6 +56,7 @@ impl TargetPanel {
         parent.append(&row);
         let nav = navigation::Controls::new(parent);
         Self {
+            agent,
             nav,
             picture,
             find,
@@ -149,7 +153,7 @@ impl UiState {
         {
             panel.search = None;
         }
-        if !panel.search.as_ref().is_some_and(|s| s.running) {
+        if !panel.agent.running() && !panel.search.as_ref().is_some_and(|s| s.running) {
             self.session.end_navigation();
         }
         panel.nav.render(panel.search.as_ref());
@@ -219,6 +223,7 @@ impl UiState {
 
     pub(super) fn connect_lookup(state: &Rc<RefCell<Self>>) {
         Self::connect_navigation(state);
+        Self::connect_agent(state);
         let panel = &state.borrow().targets;
         for (button, scrolling) in [(&panel.find, false), (&panel.scroll, true)] {
             let weak = Rc::downgrade(state);
@@ -226,6 +231,9 @@ impl UiState {
                 let Some(state) = weak.upgrade() else { return };
                 let mut s = state.borrow_mut();
                 s.check_shield();
+                if s.targets.agent.busy() {
+                    return;
+                }
                 let Some(target) = s.local_lookup(scrolling) else {
                     return;
                 };
